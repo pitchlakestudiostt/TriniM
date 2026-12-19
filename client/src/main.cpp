@@ -1,16 +1,25 @@
 // trinim-client: native driver for one Join. The launcher spawns one per session.
-// This bootstrap parses the CLI and emits an echo of the parsed state on stdout, so the
-// launcher's JSON event loop sees a valid start record. Transport + extension IPC land
-// in the next iteration.
+//
+// When an --address is supplied, we actually connect over TCP and pump server events to
+// stdout as JSON lines. Without one, we fall back to the previous dry-emit behaviour so
+// the launcher can still probe us.
 
 #include "cli.hpp"
+#include "net.hpp"
 
 #include <protocol/messages.hpp>
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <fstream>
 #include <iostream>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <thread>
 
 #ifdef _WIN32
 #  include <windows.h>
@@ -20,92 +29,178 @@ using Json = nlohmann::json;
 
 namespace {
 
+std::mutex g_out_mu;
+
 void emit(const Json& record) {
-  std::cout << record.dump() << '\n' << std::flush;
+    std::lock_guard lk(g_out_mu);
+    std::cout << record.dump() << '\n' << std::flush;
 }
 
 bool launched_from_explorer() {
 #ifdef _WIN32
-  DWORD list[2] = {};
-  return GetConsoleProcessList(list, 2) == 1;
+    DWORD list[2] = {};
+    return GetConsoleProcessList(list, 2) == 1;
 #else
-  return false;
+    return false;
 #endif
 }
 
 void pause_for_user() {
-  if (!launched_from_explorer()) return;
-  std::cerr << "\nPress Enter to close this window...";
-  std::cin.get();
+    if (!launched_from_explorer()) return;
+    std::cerr << "\nPress Enter to close this window...";
+    std::cin.get();
+}
+
+bool split_hostport(const std::string& spec, std::string& host, std::uint16_t& port) {
+    const auto colon = spec.rfind(':');
+    if (colon == std::string::npos) { host = spec; port = 30120; return true; }
+    host = spec.substr(0, colon);
+    int v = std::atoi(spec.substr(colon + 1).c_str());
+    if (v <= 0 || v > 65535) return false;
+    port = static_cast<std::uint16_t>(v);
+    return true;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  struct PauseGuard { ~PauseGuard() { pause_for_user(); } } pause_guard;
+    struct PauseGuard { ~PauseGuard() { pause_for_user(); } } pause_guard;
 
-  if (argc <= 1) {
-    std::cerr <<
-R"(trinim-client — native join driver (one process per Join).
+    if (argc <= 1) {
+        std::cerr <<
+R"(trinim-client — native join driver.
 
-This is a CLI tool the launcher spawns with the right flags. If you opened it directly,
-you probably meant to run the launcher window instead:
+Usage: trinim-client [options] <address[:port]>
 
-    cd launcher
-    pnpm tauri dev
+  --adapter larp                target game adapter
+  --larp-pid <N>                PID of the attached game process
+  --transport tcp               (default; only option today)
+  --login-stdin 1               read a login token from stdin (first line, LF)
 
-For CLI usage, pass --help to see the full flag surface.
+Without arguments this is a no-op CLI.
 )";
-    return 2;
-  }
-
-  trinim::client::Cli cli;
-  try {
-    cli = trinim::client::parse(argc, argv);
-  } catch (const std::exception& e) {
-    if (std::string(e.what()) == "help") {
-      std::cerr << trinim::client::help_text();
-      return 0;
+        return 2;
     }
-    std::cerr << "trinim-client: " << e.what() << "\n\n";
-    std::cerr << trinim::client::help_text();
-    return 2;
-  }
 
-  // Start record: a single JSON line describing what we received. Mirrors the SixM
-  // adapter/active/login triplet on launch so the launcher can wire the event loop today.
-  Json start = {
-    {"type", "adapter"},
-    {"adapter", cli.adapter.empty() ? "unset" : cli.adapter},
-    {"transport", cli.transport},
-    {"address", cli.address},
-    {"pinned", cli.tls_pin.has_value()},
-    {"larp_pid", cli.game_pid.value_or(0)},
-    {"shared_world", cli.shared_world},
-    {"require_runtime_ready", cli.require_runtime_ready},
-    {"require_spawn_target", cli.require_spawn_target},
-    {"interactive", cli.interactive},
-  };
-  emit(start);
+    trinim::client::Cli cli;
+    try {
+        cli = trinim::client::parse(argc, argv);
+    } catch (const std::exception& e) {
+        if (std::string(e.what()) == "help") {
+            std::cerr << trinim::client::help_text();
+            return 0;
+        }
+        std::cerr << "trinim-client: " << e.what() << "\n\n";
+        std::cerr << trinim::client::help_text();
+        return 2;
+    }
 
-  // Readiness probes exit early and quietly.
-  if (cli.larp_check) {
-    emit({{"type", "active"}, {"ok", false}, {"reason", "adapter-not-wired"}});
-    return 2;  // SixM returns 2 when the required capability is unavailable
-  }
+    // Start record first, unconditional — the launcher reads this to confirm we booted.
+    emit({
+        {"type", "adapter"},
+        {"adapter", cli.adapter.empty() ? "unset" : cli.adapter},
+        {"transport", cli.transport},
+        {"address", cli.address},
+        {"larp_pid", cli.game_pid.value_or(0)},
+    });
 
-  if (cli.larp_status.has_value()) {
-    emit({{"type", "runtime_observation"}, {"pid", *cli.larp_status}, {"attached", false}});
+    if (cli.larp_check) {
+        emit({{"type", "active"}, {"ok", false}, {"reason", "adapter-not-wired"}});
+        return 2;
+    }
+    if (cli.larp_status.has_value()) {
+        emit({{"type", "runtime_observation"}, {"pid", *cli.larp_status}, {"attached", false}});
+        return 0;
+    }
+
+    if (cli.address.empty()) {
+        emit({{"type", "stopped"}, {"reason", "no-address"}});
+        return 2;
+    }
+
+    // --- Real TCP connect from here on ---------------------------------------------
+
+    std::string host;
+    std::uint16_t port = 30120;
+    if (!split_hostport(cli.address, host, port)) {
+        emit({{"type", "stopped"}, {"reason", "bad-address"}, {"address", cli.address}});
+        return 2;
+    }
+
+    // Credential pickup, if the launcher pushed one on stdin.
+    std::string login_token;
+    if (cli.login_stdin) {
+        if (!std::getline(std::cin, login_token)) {
+            emit({{"type", "stopped"}, {"reason", "login-stdin-empty"}});
+            return 2;
+        }
+        if (login_token.size() > 4096) {
+            emit({{"type", "stopped"}, {"reason", "login-stdin-too-large"}});
+            return 2;
+        }
+    } else if (cli.login_file) {
+        // Read first line only to match the SixM contract.
+        // (Minimal implementation; expand to proper token files later.)
+        std::ifstream f(*cli.login_file);
+        if (f) std::getline(f, login_token);
+    } else if (cli.login_inline) {
+        login_token = *cli.login_inline;
+    }
+
+    emit({{"type", "login"}, {"ok", !login_token.empty()}});
+
+    std::atomic<bool> stop_reading { false };
+    trinim::client::Connection conn([&](const Json& msg) {
+        emit({ {"type", msg.value("type", std::string{"server_event"})},
+               {"server", msg} });
+        if (msg.value("type", "") == "bye") stop_reading.store(true);
+    });
+
+    std::string err;
+    if (!conn.connect(host, port, err)) {
+        emit({{"type", "stopped"}, {"reason", "connect-failed"}, {"error", err}});
+        return 1;
+    }
+    emit({{"type", "connected"}, {"host", host}, {"port", port}});
+
+    // Hello
+    conn.send({ {"type", "hello"},
+                {"protocol", "trinim/0.1"},
+                {"client", "trinim-client/0.1.0"},
+                {"name", "Player"},
+                {"larp_pid", cli.game_pid.value_or(0)},
+                {"has_token", !login_token.empty()} });
+
+    // Server → stdout pump runs in its own thread.
+    std::thread reader([&]{ conn.run_blocking(); });
+
+    // Ping loop every 5 s so the launcher sees sustained progress.
+    std::thread pinger([&]{
+        while (!stop_reading.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            if (stop_reading.load()) break;
+            conn.send({ {"type", "ping"} });
+        }
+    });
+
+    // Interactive mode: read stdin for `quit` lines.
+    if (cli.interactive) {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line == "quit") { conn.send({ {"type", "quit"} }); break; }
+            if (!line.empty()) conn.send({ {"type", "chat.say"}, {"text", line} });
+        }
+    } else {
+        // Non-interactive: wait until the reader thread exits or a stop signal arrives.
+        while (!stop_reading.load() && reader.joinable()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+    }
+
+    stop_reading.store(true);
+    conn.close();
+    if (reader.joinable()) reader.join();
+    if (pinger.joinable()) pinger.join();
+    emit({{"type", "stopped"}, {"ok", true}});
     return 0;
-  }
-
-  if (cli.address.empty()) {
-    emit({{"type", "stopped"}, {"reason", "no-address"}});
-    return 2;
-  }
-
-  // No transport yet — report leaving and exit. The launcher sees a clean end-of-session line.
-  emit({{"type", "leaving"}, {"reason", "transport-not-wired-in-this-build"}});
-  emit({{"type", "stopped"}, {"ok", true}});
-  return 0;
 }

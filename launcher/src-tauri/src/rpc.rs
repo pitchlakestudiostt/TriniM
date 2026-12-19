@@ -4,7 +4,13 @@
 use crate::{vodka, AppState};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::process::Stdio;
 use tauri::{Emitter, State};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
@@ -118,31 +124,91 @@ pub async fn launcher_request(
                 (s.local.game.vodka_path.clone(), s.local.game.game_path.clone(), server)
             };
 
-            // Stage 1: connecting — show the user we picked up the request.
             stage(&app, &state, "connecting", Some(format!("Preparing hook for {}:{}", server.address, server.port))).await;
-            notify(&app, "Preparing", Some(&format!("Copying TriniHook.dll into <vodka>\\mods\\")), "loading", Some("connect-stage"));
-
-            let vodka_path = vodka_path.ok_or(vodka::LaunchError::VodkaMissing)?;
-            let game_exe   = game_exe.ok_or(vodka::LaunchError::GameMissing)?;
+            notify(&app, "Preparing", Some("Copying TriniHook.dll into <vodka>\\mods\\"), "loading", Some("connect-stage"));
 
             let hook_dll = std::env::current_exe().ok()
                 .and_then(|p| p.parent().map(|q| q.join("TriniHook.dll")))
                 .filter(|p| p.exists())
                 .map(|p| p.display().to_string());
 
-            // Stage 2: spawning vodka.
-            notify(&app, "Spawning vodka.exe", Some(&format!("console=series-s, game={}", game_exe)), "loading", Some("connect-stage"));
+            let pid = match (vodka_path.clone(), game_exe.clone()) {
+                (Some(vp), Some(ge)) => {
+                    notify(&app, "Spawning vodka.exe", Some(&format!("console=series-s, game={}", ge)), "loading", Some("connect-stage"));
+                    Some(vodka::launch(&vodka::LaunchArgs {
+                        vodka_path: vp,
+                        game_exe:   ge,
+                        console:    "series-s".into(),
+                        hook_dll,
+                    })?)
+                }
+                _ => {
+                    notify(&app, "vodka not set", Some("Skipping game launch — attaching client only. Pick folders on Installations."), "warn", Some("connect-stage"));
+                    None
+                }
+            };
 
-            let pid = vodka::launch(&vodka::LaunchArgs {
-                vodka_path,
-                game_exe,
-                console: "series-s".into(),
-                hook_dll,
-            })?;
+            if let Some(pid) = pid {
+                notify(&app, "vodka started", Some(&format!("PID {pid} · spawning trinim-client")), "success", Some("connect-stage"));
+            }
 
-            // Stage 3: handshake placeholder.
-            stage(&app, &state, "authenticating", Some(format!("vodka PID {pid}, awaiting hook"))).await;
-            notify(&app, "vodka started", Some(&format!("PID {pid} · waiting for TriniHook attach")), "success", Some("connect-stage"));
+            // --- bridge: launch trinim-client and pipe its JSON events to the UI ----
+            let client_exe = crate::state::LauncherState::find_client_exe();
+            let server_addr = format!("{}:{}", server.address, server.port);
+
+            if let Some(exe) = client_exe {
+                stage(&app, &state, "authenticating", Some(format!("trinim-client → {}", server_addr))).await;
+
+                let app_for_task = app.clone();
+                let state_for_task = state.inner.clone();
+                let session_name = server.name.clone();
+                let pid_for_task = pid;
+                let addr_for_task = server_addr.clone();
+                tokio::spawn(async move {
+                    let mut cmd = Command::new(&exe);
+                    cmd.arg("--adapter").arg("larp")
+                       .arg("--transport").arg("tcp");
+                    if let Some(p) = pid_for_task { cmd.arg("--larp-pid").arg(p.to_string()); }
+                    cmd.arg(&addr_for_task);
+                    cmd.stdout(Stdio::piped())
+                       .stderr(Stdio::piped())
+                       .stdin(Stdio::null());
+                    #[cfg(windows)]
+                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+                    match cmd.spawn() {
+                        Err(e) => {
+                            let app = app_for_task.clone();
+                            notify(&app, "Client spawn failed", Some(&e.to_string()), "error", Some("client-stream"));
+                            let mut s = state_for_task.lock().await;
+                            s.connection.state = "failed".into();
+                            s.connection.message = Some(format!("spawn: {e}"));
+                            emit_update_state(&app, &*s);
+                        }
+                        Ok(mut child) => {
+                            if let Some(stdout) = child.stdout.take() {
+                                let reader = BufReader::new(stdout);
+                                let mut lines = reader.lines();
+                                while let Ok(Some(line)) = lines.next_line().await {
+                                    let parsed: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| json!({ "raw": line }));
+                                    handle_client_event(&app_for_task, &state_for_task, &parsed, &session_name, &addr_for_task).await;
+                                }
+                            }
+                            let _ = child.wait().await;
+                            let mut s = state_for_task.lock().await;
+                            if s.connection.state != "connected" {
+                                s.connection.state = "disconnected".into();
+                            }
+                            s.connection.message = Some("trinim-client exited".into());
+                            emit_update_state(&app_for_task, &*s);
+                            notify(&app_for_task, "Client exited", None, "info", Some("client-stream"));
+                        }
+                    }
+                });
+            } else {
+                notify(&app, "trinim-client missing", Some("Build the C++ side (ops\\Build.ps1) so the launcher can bridge to the server."), "warn", Some("connect-stage"));
+                stage(&app, &state, "failed", Some("trinim-client.exe not found".into())).await;
+            }
 
             {
                 let mut s = state.inner.lock().await;
@@ -151,7 +217,7 @@ pub async fn launcher_request(
                 emit_update_state(&app, &*s);
             }
 
-            Ok(json!({ "ok": true, "pid": pid }))
+            Ok(json!({ "ok": true, "pid": pid, "bridged": true }))
         }
 
         "launcher.disconnect" => {
@@ -207,6 +273,67 @@ pub async fn launcher_request(
 fn emit_update_state(app: &tauri::AppHandle, s: &crate::state::LauncherState) {
     if let Err(e) = app.emit("launcher.update_state", s) {
         tracing::warn!(error = %e, "emit launcher.update_state failed");
+    }
+}
+
+/// Apply one JSON event line produced by trinim-client to the launcher state.
+/// Forwards everything the user cares about to the notification channel too.
+async fn handle_client_event(
+    app: &tauri::AppHandle,
+    inner: &std::sync::Arc<tokio::sync::Mutex<crate::state::LauncherState>>,
+    msg: &serde_json::Value,
+    session_name: &str,
+    server_addr: &str,
+) {
+    let type_ = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match type_ {
+        "adapter" => {
+            notify(app, "Client up", Some(&format!("adapter={}", msg.get("adapter").and_then(|v| v.as_str()).unwrap_or("?"))), "info", Some("client-stream"));
+        }
+        "connected" => {
+            let mut s = inner.lock().await;
+            s.connection.state = "synchronising_world".into();
+            s.connection.message = Some(format!("TCP {server_addr}"));
+            emit_update_state(app, &*s);
+            notify(app, "TCP connected", Some(server_addr), "success", Some("client-stream"));
+        }
+        "login" => { notify(app, "Credential staged", None, "info", Some("client-stream")); }
+        "session.authenticated" | "server_event" => {
+            // The client wraps server messages as {"type": "server_event", "server": {...}}
+            // older variants may also emit the raw "session.authenticated" type.
+            let (server_type, payload) = match (msg.get("server"), type_) {
+                (Some(p), _) => (p.get("type").and_then(|v| v.as_str()).unwrap_or(""), p.clone()),
+                (None, t)    => (t, msg.clone()),
+            };
+            if server_type == "welcome" {
+                let hostname = payload.get("hostname").and_then(|v| v.as_str()).unwrap_or(session_name);
+                let mut s = inner.lock().await;
+                s.connection.state = "authenticating".into();
+                s.connection.message = Some(format!("welcomed by {hostname}"));
+                emit_update_state(app, &*s);
+                notify(app, "Server welcome", Some(hostname), "success", Some("client-stream"));
+            } else if server_type == "session.authenticated" {
+                let mut s = inner.lock().await;
+                s.connection.state = "connected".into();
+                s.connection.message = Some(format!("session {}", payload.get("session").map(|v| v.to_string()).unwrap_or_default()));
+                emit_update_state(app, &*s);
+                notify(app, "Session authenticated", None, "success", Some("client-stream"));
+            } else if server_type == "pong" {
+                let players = payload.get("players").and_then(|v| v.as_u64()).unwrap_or(0);
+                notify(app, "Server heartbeat", Some(&format!("{players} players online")), "info", Some("heartbeat"));
+            } else if server_type == "chat.line" {
+                let from = payload.get("from").and_then(|v| v.as_str()).unwrap_or("?");
+                let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                notify(app, from, Some(text), "info", None);
+            }
+        }
+        "stopped" | "leaving" => {
+            let mut s = inner.lock().await;
+            s.connection.state = "disconnected".into();
+            s.connection.message = msg.get("reason").and_then(|v| v.as_str()).map(|s| s.to_string());
+            emit_update_state(app, &*s);
+        }
+        _ => {}
     }
 }
 

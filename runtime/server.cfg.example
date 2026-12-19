@@ -1,0 +1,64 @@
+# TriniM server.cfg — operator-facing configuration.
+#
+# Same DSL as FXServer (set/sets/setr, endpoint_add_tcp/udp, start/ensure, exec, #comments).
+# Start the server with:
+#
+#     trinim-server.exe +exec server.cfg
+#
+# Or use the bundled start.bat / start.sh in the server folder.
+
+# -- Networking --------------------------------------------------------------
+endpoint_add_tcp "0.0.0.0:30120"
+endpoint_add_udp "0.0.0.0:30120"
+
+# -- Identity ----------------------------------------------------------------
+sv_hostname    "TriniM — My Server"
+sv_projectName "My Server"
+sv_projectDesc "A TriniM freeroam server"
+sv_maxclients  32
+
+# License key from keymaster.trinim.win (optional for private servers).
+# sv_licenseKey "ABC123..."
+
+# -- Scripthook / adapter policy --------------------------------------------
+# allow | deny — whether the native menu, hook extensions, and ViceHook mods
+# are permitted on this server.
+sv_scriptHookAllowed 0
+
+# -- Game selection ---------------------------------------------------------
+# larp  (GTA VI / LarpCity via vodka)
+# vodka (any vodka-wrapped title)
+# gta5  (future, placeholder)
+sv_gameName larp
+
+# -- Admin principals -------------------------------------------------------
+# Format: add_principal "identifier.<kind>:<value>" group.<group>
+# add_principal identifier.steam:1100001xxxxxxxx group.admin
+
+# -- Resources --------------------------------------------------------------
+# System resources ship in <server>/trinim/system_resources and are auto-mounted.
+ensure chat
+ensure sessionmanager
+ensure trinim.characters
+ensure trinim.lifecycle
+
+# Add your own resources into <server>/resources and `ensure` them here.
+# ensure my_gamemode
+# ensure [maps]/my_map
+
+# -- Convars for your scripts ------------------------------------------------
+# sets = string, client can read; setr = replicated; set = server-only.
+sets locale "en-US"
+set  default_spawn_point "408.4,-979.5,30.7,90"
+
+# -- Logging / state --------------------------------------------------------
+sv_logDir   "logs"
+sv_stateDir "state"
+sv_db       "state/gameplay.db"
+
+# -- Admin/diagnostics listener ---------------------------------------------
+# Enables the HTTP admin panel at the given interface:port.
+# http_endpoint_enabled 1
+# http_endpoint_listen  "127.0.0.1:30121"
+
+# -- Done --------------------------------------------------------------------

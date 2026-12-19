@@ -1,20 +1,29 @@
 // trinim-server: dedicated server bootstrap.
 //
-// Usage: trinim-server <server.toml> <gameplay.toml>
+// Two invocation forms:
 //
-// This is the preflight: load configs, discover resources, cross-check declared permissions
-// against the server's grants, print a readiness report. The transport, Lua VM and SQLite
-// state come online in follow-up iterations.
+//   trinim-server +exec <server.cfg>                        (FXServer-style)
+//   trinim-server <data/server.toml> <data/gameplay.toml>   (internal dev loop)
+//
+// The cfg form loads everything an operator cares about (endpoints, hostname, ensure list,
+// convars) from a single file next to the binary. The TOML form stays for our own dev
+// harness; it skips the TCP listener.
 
+#include "cfg.hpp"
 #include "config.hpp"
 #include "log.hpp"
+#include "manifest.hpp"
+#include "net.hpp"
 #include "resources.hpp"
 
 #include <protocol/permissions.hpp>
 
+#include <atomic>
+#include <csignal>
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -27,158 +36,186 @@ namespace {
 
 bool launched_from_explorer() {
 #ifdef _WIN32
-  // Heuristic: if our console has exactly one process attached (ours), we were started by
-  // explorer — pause so the user can read the message before the window closes.
-  DWORD list[2] = {};
-  const DWORD count = GetConsoleProcessList(list, 2);
-  return count == 1;
+    DWORD list[2] = {};
+    return GetConsoleProcessList(list, 2) == 1;
 #else
-  return false;
+    return false;
 #endif
 }
 
 void pause_for_user() {
-  if (!launched_from_explorer()) return;
-  std::cerr << "\nPress Enter to close this window...";
-  std::cin.get();
+    if (!launched_from_explorer()) return;
+    std::cerr << "\nPress Enter to close this window...";
+    std::cin.get();
 }
 
 int usage() {
-  std::cerr <<
+    std::cerr <<
 R"(trinim-server — dedicated multiplayer server for TriniM.
 
-This is a CLI. The launcher spawns it with the right config files. If you want to run it
-yourself, open PowerShell in the repo root and use the bundled start script:
+Usage:
 
-    .\ops\Start-TriniM.ps1
+  trinim-server +exec server.cfg
+  trinim-server data\server.toml data\gameplay.toml     (internal dev)
 
-Or invoke directly:
+The cfg form reads an FXServer-style server.cfg:
 
-    trinim-server.exe data\server.toml data\gameplay.toml
+  endpoint_add_tcp "0.0.0.0:30120"
+  sv_hostname "My TriniM Server"
+  sv_maxclients 32
+  ensure chat
+  ensure trinim.characters
 
-For the launcher window with the full UI, run instead:
-
-    cd launcher
-    pnpm tauri dev
+See runtime/server.cfg.example for the full template.
 )";
-  pause_for_user();
-  return 2;
+    pause_for_user();
+    return 2;
 }
+
+std::atomic<bool> g_running { true };
+
+#ifdef _WIN32
+BOOL WINAPI console_ctrl(DWORD ctrl) {
+    if (ctrl == CTRL_C_EVENT || ctrl == CTRL_BREAK_EVENT || ctrl == CTRL_CLOSE_EVENT) {
+        g_running.store(false);
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 
 void print_banner() {
-  std::cout << "----------------------------------------\n"
-            << " TriniM server 0.1.0 — startup preflight \n"
-            << "----------------------------------------\n";
+    std::cout << "----------------------------------------\n"
+              << " TriniM server 0.1.0                   \n"
+              << "----------------------------------------\n";
 }
 
-bool cross_check_grants(const trinim::server::GameplayConfig& gp,
-                        const std::vector<trinim::server::ResourceManifest>& resources) {
-  bool ok = true;
+int run_cfg(const fs::path& cfg_path) {
+    trinim::server::ServerCfg cfg;
+    try { cfg = trinim::server::load_server_cfg(cfg_path); }
+    catch (const std::exception& e) { trinim::log::error_(std::string("cfg: ") + e.what()); return 1; }
 
-  // Build lookups.
-  std::unordered_set<std::string> resource_ids;
-  for (const auto& r : resources) resource_ids.insert(r.id);
+    print_banner();
+    trinim::log::info("hostname: " + cfg.sv_hostname);
+    trinim::log::info("game    : " + cfg.sv_gameName);
+    trinim::log::info("capacity: " + std::to_string(cfg.sv_maxclients));
 
-  // 1. Every grant entry must name a known resource.
-  for (const auto& [resource_id, perms] : gp.grants) {
-    if (!resource_ids.contains(resource_id)) {
-      trinim::log::warn(std::string("grants: resource '") + resource_id + "' is unknown");
-      ok = false;
+    const auto base = cfg.source.parent_path();
+
+    // Resource search path: operator's `resources/` next to the cfg, then the shipped
+    // `trinim/system_resources/`.
+    std::vector<fs::path> search_roots = {
+        base / "resources",
+        base / "trinim" / "system_resources",
+    };
+
+    std::vector<trinim::server::ResourceManifest> resources;
+    std::unordered_set<std::string> ensure(cfg.start_resources.begin(), cfg.start_resources.end());
+
+    for (const auto& root : search_roots) {
+        auto found = trinim::server::discover_resources(root);
+        for (auto& r : found) {
+            if (!ensure.empty() && !ensure.count(r.id)) continue;   // not ensured: skip
+            resources.push_back(std::move(r));
+        }
     }
-    for (const auto& p : perms) {
-      if (!trinim::permissions::is_known(p)) {
-        trinim::log::warn(std::string("grants: '") + resource_id + "' declares unknown permission '" + p + "'");
-        ok = false;
-      }
-    }
-  }
 
-  // 2. Every declared permission on a resource must either be granted or be ungranted and the
-  //    resource told accordingly at load time. For now, emit a hint when a declared permission
-  //    is missing from the server's grant map.
-  for (const auto& r : resources) {
-    const auto it = gp.grants.find(r.id);
-    const auto* granted = (it == gp.grants.end()) ? nullptr : &it->second;
-    for (const auto& p : r.declared_permissions) {
-      if (!trinim::permissions::is_known(p)) {
-        trinim::log::warn(std::string("resource '") + r.id + "' declares unknown permission '" + p + "'");
-        ok = false;
-        continue;
-      }
-      if (!granted ||
-          std::find(granted->begin(), granted->end(), p) == granted->end()) {
-        trinim::log::info(std::string("resource '") + r.id + "' declares '" + p + "' but server has not granted it (call will fail with not_allowed)");
-      }
+    trinim::log::info("resources:");
+    for (const auto& r : resources) {
+        std::string perms;
+        for (const auto& p : r.declared_permissions) { if (!perms.empty()) perms += ","; perms += p; }
+        trinim::log::info("  - " + r.id + "  v" + r.version + "  perms=[" + perms + "]");
     }
-  }
 
-  return ok;
+    // Report unresolved `ensure` entries.
+    for (const auto& want : cfg.start_resources) {
+        const auto it = std::find_if(resources.begin(), resources.end(),
+                                     [&](const auto& r) { return r.id == want; });
+        if (it == resources.end()) trinim::log::warn("ensure '" + want + "' did not resolve to any resource");
+    }
+
+    // Bind every endpoint. TCP only for now; UDP is routed through the same table but
+    // ignored at bind-time.
+    trinim::server::Listener listener(cfg.sv_hostname, cfg.sv_maxclients);
+    int bound = 0;
+    for (const auto& ep : cfg.endpoints) {
+        if (ep.proto != "tcp") continue;
+        std::string err;
+        if (listener.bind(ep.host, ep.port, err)) ++bound;
+        else trinim::log::error_("bind " + ep.host + ":" + std::to_string(ep.port) + " failed: " + err);
+    }
+    if (bound == 0) {
+        trinim::log::error_("no TCP endpoints bound — add `endpoint_add_tcp \"0.0.0.0:30120\"` to " + cfg_path.filename().string());
+        return 1;
+    }
+
+#ifdef _WIN32
+    ::SetConsoleCtrlHandler(console_ctrl, TRUE);
+#else
+    std::signal(SIGINT,  [](int){ g_running.store(false); });
+    std::signal(SIGTERM, [](int){ g_running.store(false); });
+#endif
+
+    listener.start();
+    trinim::log::info("server up — press Ctrl+C to stop");
+
+    while (g_running.load()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    trinim::log::info("shutting down...");
+    listener.stop();
+    return 0;
+}
+
+int run_toml(const fs::path& server_toml, const fs::path& gameplay_toml) {
+    trinim::server::ServerConfig server;
+    trinim::server::GameplayConfig gameplay;
+    try {
+        server   = trinim::server::load_server_config(server_toml);
+        gameplay = trinim::server::load_gameplay_config(gameplay_toml);
+    } catch (const std::exception& e) {
+        trinim::log::error_(std::string("config load failed: ") + e.what());
+        return 1;
+    }
+    if (server.id != gameplay.server_id) {
+        trinim::log::error_(std::string("server.id='") + server.id +
+                            "' does not match gameplay.server_id='" + gameplay.server_id + "'");
+        return 1;
+    }
+
+    print_banner();
+    trinim::log::info(std::string("server: ") + server.name + " (" + server.id + ")");
+    trinim::log::info(std::string("listen: ") + server.network_address + ":" + std::to_string(server.network_port));
+
+    const fs::path base = gameplay_toml.parent_path();
+    const fs::path resources_dir =
+        gameplay.resources_dir.is_absolute() ? gameplay.resources_dir : (base.parent_path() / gameplay.resources_dir);
+    const auto resources = trinim::server::discover_resources(resources_dir);
+
+    trinim::log::info(std::string("resources at ") + resources_dir.string() +
+                      ": " + std::to_string(resources.size()) + " found");
+    for (const auto& r : resources) {
+        std::string perms;
+        for (const auto& p : r.declared_permissions) { if (!perms.empty()) perms += ","; perms += p; }
+        trinim::log::info("  - " + r.id + "  v" + r.version + "  perms=[" + perms + "]");
+    }
+
+    trinim::log::info("preflight OK — pass +exec server.cfg to actually bind endpoints");
+    return 0;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 3) return usage();
+    struct PauseGuard { ~PauseGuard() { pause_for_user(); } } pause_guard;
 
-  struct PauseGuard {
-    ~PauseGuard() { pause_for_user(); }
-  } pause_guard;
+    if (argc <= 1) return usage();
 
-
-  const fs::path server_toml  = argv[1];
-  const fs::path gameplay_toml = argv[2];
-
-  trinim::server::ServerConfig server;
-  trinim::server::GameplayConfig gameplay;
-  try {
-    server   = trinim::server::load_server_config(server_toml);
-    gameplay = trinim::server::load_gameplay_config(gameplay_toml);
-  } catch (const std::exception& e) {
-    trinim::log::error_(std::string("config load failed: ") + e.what());
-    return 1;
-  }
-
-  if (server.id != gameplay.server_id) {
-    trinim::log::error_(std::string("server.id='") + server.id +
-                        "' does not match gameplay.server_id='" + gameplay.server_id + "'");
-    return 1;
-  }
-
-  print_banner();
-  trinim::log::info(std::string("server: ") + server.name + " (" + server.id + ")");
-  trinim::log::info(std::string("listen: ") + server.network_address + ":" + std::to_string(server.network_port));
-  trinim::log::info(std::string("state : ") + server.state_directory.string());
-  trinim::log::info(std::string("db    : ") + gameplay.database.string());
-  trinim::log::info(std::string("auth  : ") + gameplay.authentication +
-                    (gameplay.auth_issuer.empty() ? "" : std::string(" (") + gameplay.auth_issuer + ")"));
-  trinim::log::info(std::string("ui    : profile=") + gameplay.ui_profile);
-
-  // Resources
-  const fs::path base = gameplay_toml.parent_path();
-  const fs::path resources_dir =
-      gameplay.resources_dir.is_absolute() ? gameplay.resources_dir : (base.parent_path() / gameplay.resources_dir);
-  const auto resources = trinim::server::discover_resources(resources_dir);
-
-  trinim::log::info(std::string("resources at ") + resources_dir.string() +
-                    ": " + std::to_string(resources.size()) + " found");
-  for (const auto& r : resources) {
-    std::string perms;
-    for (const auto& p : r.declared_permissions) {
-      if (!perms.empty()) perms += ",";
-      perms += p;
+    const std::string a1 = argv[1];
+    if (a1 == "+exec" && argc >= 3) {
+        return run_cfg(fs::path(argv[2]));
     }
-    trinim::log::info("  - " + r.id + "  v" + r.version +
-                      "  scripts=[" + (r.scripts.empty() ? "" : r.scripts.front()) +
-                      (r.scripts.size() > 1 ? ",...]" : "]") +
-                      "  perms=[" + perms + "]");
-  }
-
-  const bool grants_ok = cross_check_grants(gameplay, resources);
-  if (!grants_ok) {
-    trinim::log::error_("grants cross-check failed; fix gameplay.toml [grants] and restart");
-    return 1;
-  }
-
-  trinim::log::info("preflight OK — transport/Lua/SQLite come online in the next iteration");
-  return 0;
+    if (argc == 3) {
+        return run_toml(fs::path(argv[1]), fs::path(argv[2]));
+    }
+    return usage();
 }

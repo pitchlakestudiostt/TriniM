@@ -1,0 +1,19 @@
+[
+  "net:base",
+  "net:tcp-server",
+  "net:http-server",
+  "trinim:scripting:core",
+  "trinim:scripting:lua",
+  "trinim:server:main",
+  "trinim:server:instance",
+  "trinim:server:impl",
+  "trinim:server:net",
+  "trinim:server:state:larp",
+  "trinim:server:monitor",
+  "trinim:resources:core",
+  "trinim:resources:metadata:lua",
+  "trinim:adapter:vodka",
+  "vfs:core",
+  "vfs:impl:server",
+  "scripting:server"
+]

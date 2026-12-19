@@ -43,3 +43,7 @@ Thumbs.db
 
 # never commit the strings dumps or scratch analysis
 notes/*.strings.txt
+
+# distribution staging
+dist/
+*.tsbuildinfo

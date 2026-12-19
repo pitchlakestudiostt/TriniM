@@ -107,12 +107,24 @@ impl LauncherState {
     }
 
     pub fn find_client_exe() -> Option<PathBuf> {
-        // Look for trinim-client.exe beside the launcher first, then in our dev build folder.
-        let candidates = [
-            std::env::current_exe().ok().and_then(|p| p.parent().map(|q| q.join("trinim-client.exe"))),
-            Some(PathBuf::from("../../build/msvc-release/bin/trinim-client.exe")),
-            Some(PathBuf::from("./trinim-client.exe")),
-        ];
-        candidates.into_iter().flatten().find(|p| p.exists())
+        // Priority:
+        //   1. Next to the launcher exe (distribution layout)
+        //   2. Dev build output, walking upward until we find TriniM/
+        //   3. CWD fallback
+        let mut candidates: Vec<PathBuf> = Vec::new();
+
+        if let Ok(self_exe) = std::env::current_exe() {
+            if let Some(dir) = self_exe.parent() {
+                candidates.push(dir.join("trinim-client.exe"));
+                // launcher is typically in launcher/src-tauri/target/release — walk up.
+                let mut d = dir.to_path_buf();
+                for _ in 0..6 {
+                    candidates.push(d.join("build/msvc-release/bin/trinim-client.exe"));
+                    if !d.pop() { break; }
+                }
+            }
+        }
+        candidates.push(PathBuf::from("./trinim-client.exe"));
+        candidates.into_iter().find(|p| p.exists())
     }
 }
