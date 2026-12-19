@@ -1,0 +1,45 @@
+cmake_minimum_required(VERSION 3.27)
+
+# Helper for stub components: one-liner DLL with a TRINIM_STUB_COMPONENT macro inside.
+function(trinim_component NAME)
+  cmake_parse_arguments(C "" "" "SOURCES;LIBS" ${ARGN})
+  add_library(${NAME} SHARED ${C_SOURCES})
+  set_target_properties(${NAME} PROPERTIES OUTPUT_NAME "${NAME}" PREFIX "")
+  target_include_directories(${NAME} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/shared
+  )
+  target_link_libraries(${NAME} PRIVATE trinim_shared ${C_LIBS})
+  if(WIN32)
+    target_link_libraries(${NAME} PRIVATE ws2_32)
+    target_compile_definitions(${NAME} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+  endif()
+  if(MSVC)
+    target_compile_options(${NAME} PRIVATE /W4 /WX /EHsc)
+  endif()
+  trinim_mirror_target(${NAME})
+endfunction()
+
+# Real components
+add_subdirectory(net.base)
+add_subdirectory(net.packet)
+add_subdirectory(net.tcp-server)
+add_subdirectory(net.http-server)
+add_subdirectory(trinim.resources.metadata.lua)
+add_subdirectory(trinim.resources.core)
+add_subdirectory(trinim.server.main)
+add_subdirectory(trinim.server.net)
+
+# Stub components (typed placeholders; load + log + export GetComponent)
+add_subdirectory(vfs.core)
+add_subdirectory(vfs.impl.server)
+add_subdirectory(trinim.scripting.core)
+add_subdirectory(trinim.scripting.lua)
+add_subdirectory(trinim.server.impl)
+add_subdirectory(trinim.server.instance)
+add_subdirectory(trinim.server.monitor)
+add_subdirectory(trinim.server.state.larp)
+add_subdirectory(trinim.server.state.vodka)
+add_subdirectory(trinim.server.gui)
+add_subdirectory(trinim.devtools)
+add_subdirectory(http.client)

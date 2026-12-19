@@ -49,6 +49,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(nlohmann_json)
 
 add_subdirectory(shared)
+add_subdirectory(components)
 add_subdirectory(server)
 add_subdirectory(client)
 add_subdirectory(adapters/vodka/TriniHook)

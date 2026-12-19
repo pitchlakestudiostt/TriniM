@@ -1,36 +1,35 @@
-// trinim-server: dedicated server bootstrap.
+// trinim-server.exe — the component loader. Everything real happens inside the DLLs
+// listed in components.json; this binary just walks the list, LoadLibrary()s each,
+// initializes in order, then hands control to trinim:server:main.
 //
-// Two invocation forms:
+// Shape matches FXServer's bootstrap:
 //
-//   trinim-server +exec <server.cfg>                        (FXServer-style)
-//   trinim-server <data/server.toml> <data/gameplay.toml>   (internal dev loop)
-//
-// The cfg form loads everything an operator cares about (endpoints, hostname, ensure list,
-// convars) from a single file next to the binary. The TOML form stays for our own dev
-// harness; it skips the TCP listener.
+//     exe → read components.json → LoadLibrary each → CreateComponent → initialize
+//     → find trinim:server:main service → run_cfg(server.cfg) → block until stop
+//     → shutdown components in reverse → unload
 
-#include "cfg.hpp"
-#include "config.hpp"
-#include "log.hpp"
-#include "manifest.hpp"
-#include "net.hpp"
-#include "resources.hpp"
+#include <component/icomponent.hpp>
+#include <component/services.hpp>
 
-#include <protocol/permissions.hpp>
+#include <nlohmann/json.hpp>
 
 #include <atomic>
-#include <csignal>
+#include <chrono>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
-#include <unordered_set>
+#include <unordered_map>
+#include <vector>
 
 #ifdef _WIN32
 #  include <windows.h>
 #endif
 
 namespace fs = std::filesystem;
+using Json   = nlohmann::json;
 
 namespace {
 
@@ -49,34 +48,11 @@ void pause_for_user() {
     std::cin.get();
 }
 
-int usage() {
-    std::cerr <<
-R"(trinim-server — dedicated multiplayer server for TriniM.
-
-Usage:
-
-  trinim-server +exec server.cfg
-  trinim-server data\server.toml data\gameplay.toml     (internal dev)
-
-The cfg form reads an FXServer-style server.cfg:
-
-  endpoint_add_tcp "0.0.0.0:30120"
-  sv_hostname "My TriniM Server"
-  sv_maxclients 32
-  ensure chat
-  ensure trinim.characters
-
-See runtime/server.cfg.example for the full template.
-)";
-    pause_for_user();
-    return 2;
-}
-
 std::atomic<bool> g_running { true };
 
 #ifdef _WIN32
-BOOL WINAPI console_ctrl(DWORD ctrl) {
-    if (ctrl == CTRL_C_EVENT || ctrl == CTRL_BREAK_EVENT || ctrl == CTRL_CLOSE_EVENT) {
+BOOL WINAPI console_ctrl(DWORD c) {
+    if (c == CTRL_C_EVENT || c == CTRL_BREAK_EVENT || c == CTRL_CLOSE_EVENT) {
         g_running.store(false);
         return TRUE;
     }
@@ -84,123 +60,69 @@ BOOL WINAPI console_ctrl(DWORD ctrl) {
 }
 #endif
 
-void print_banner() {
-    std::cout << "----------------------------------------\n"
-              << " TriniM server 0.1.0                   \n"
-              << "----------------------------------------\n";
+struct LoaderContext final : public trinim::component::ComponentContext {
+    std::unordered_map<std::string, void*> services;
+    std::vector<std::string>                args;
+    std::string                              exe_dir_;
+
+    void* get_service(const char* n) override {
+        if (!n) return nullptr;
+        const auto it = services.find(n);
+        return it == services.end() ? nullptr : it->second;
+    }
+    void put_service(const char* n, void* svc) override {
+        if (n) services[n] = svc;
+    }
+    void log(const char* level, const char* message) override {
+        std::cout << (level ? level : "info") << "  " << (message ? message : "") << "\n" << std::flush;
+    }
+    int           argc() const override { return static_cast<int>(args.size()); }
+    const char*   argv(int i) const override {
+        return (i >= 0 && i < static_cast<int>(args.size())) ? args[i].c_str() : nullptr;
+    }
+    const char*   exe_dir() const override { return exe_dir_.c_str(); }
+};
+
+// Converts a canonical component name ("trinim:server:main") into its DLL file name
+// ("trinim.server.main.dll"). CMake uses the dotted form for target names on disk.
+std::string dll_name(const std::string& canonical) {
+    std::string out;
+    out.reserve(canonical.size() + 4);
+    for (const char c : canonical) out.push_back(c == ':' ? '.' : c);
+    out += ".dll";
+    return out;
 }
 
-int run_cfg(const fs::path& cfg_path) {
-    trinim::server::ServerCfg cfg;
-    try { cfg = trinim::server::load_server_cfg(cfg_path); }
-    catch (const std::exception& e) { trinim::log::error_(std::string("cfg: ") + e.what()); return 1; }
-
-    print_banner();
-    trinim::log::info("hostname: " + cfg.sv_hostname);
-    trinim::log::info("game    : " + cfg.sv_gameName);
-    trinim::log::info("capacity: " + std::to_string(cfg.sv_maxclients));
-
-    const auto base = cfg.source.parent_path();
-
-    // Resource search path: operator's `resources/` next to the cfg, then the shipped
-    // `trinim/system_resources/`.
-    std::vector<fs::path> search_roots = {
-        base / "resources",
-        base / "trinim" / "system_resources",
-    };
-
-    std::vector<trinim::server::ResourceManifest> resources;
-    std::unordered_set<std::string> ensure(cfg.start_resources.begin(), cfg.start_resources.end());
-
-    for (const auto& root : search_roots) {
-        auto found = trinim::server::discover_resources(root);
-        for (auto& r : found) {
-            if (!ensure.empty() && !ensure.count(r.id)) continue;   // not ensured: skip
-            resources.push_back(std::move(r));
-        }
-    }
-
-    trinim::log::info("resources:");
-    for (const auto& r : resources) {
-        std::string perms;
-        for (const auto& p : r.declared_permissions) { if (!perms.empty()) perms += ","; perms += p; }
-        trinim::log::info("  - " + r.id + "  v" + r.version + "  perms=[" + perms + "]");
-    }
-
-    // Report unresolved `ensure` entries.
-    for (const auto& want : cfg.start_resources) {
-        const auto it = std::find_if(resources.begin(), resources.end(),
-                                     [&](const auto& r) { return r.id == want; });
-        if (it == resources.end()) trinim::log::warn("ensure '" + want + "' did not resolve to any resource");
-    }
-
-    // Bind every endpoint. TCP only for now; UDP is routed through the same table but
-    // ignored at bind-time.
-    trinim::server::Listener listener(cfg.sv_hostname, cfg.sv_maxclients);
-    int bound = 0;
-    for (const auto& ep : cfg.endpoints) {
-        if (ep.proto != "tcp") continue;
-        std::string err;
-        if (listener.bind(ep.host, ep.port, err)) ++bound;
-        else trinim::log::error_("bind " + ep.host + ":" + std::to_string(ep.port) + " failed: " + err);
-    }
-    if (bound == 0) {
-        trinim::log::error_("no TCP endpoints bound — add `endpoint_add_tcp \"0.0.0.0:30120\"` to " + cfg_path.filename().string());
-        return 1;
-    }
-
+std::string absolute_exe_dir() {
 #ifdef _WIN32
-    ::SetConsoleCtrlHandler(console_ctrl, TRUE);
+    wchar_t buf[MAX_PATH] = {};
+    const DWORD n = ::GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (!n) return ".";
+    fs::path p(buf);
+    return p.parent_path().string();
 #else
-    std::signal(SIGINT,  [](int){ g_running.store(false); });
-    std::signal(SIGTERM, [](int){ g_running.store(false); });
+    return fs::current_path().string();
 #endif
-
-    listener.start();
-    trinim::log::info("server up — press Ctrl+C to stop");
-
-    while (g_running.load()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-    trinim::log::info("shutting down...");
-    listener.stop();
-    return 0;
 }
 
-int run_toml(const fs::path& server_toml, const fs::path& gameplay_toml) {
-    trinim::server::ServerConfig server;
-    trinim::server::GameplayConfig gameplay;
-    try {
-        server   = trinim::server::load_server_config(server_toml);
-        gameplay = trinim::server::load_gameplay_config(gameplay_toml);
-    } catch (const std::exception& e) {
-        trinim::log::error_(std::string("config load failed: ") + e.what());
-        return 1;
-    }
-    if (server.id != gameplay.server_id) {
-        trinim::log::error_(std::string("server.id='") + server.id +
-                            "' does not match gameplay.server_id='" + gameplay.server_id + "'");
-        return 1;
-    }
+struct LoadedComponent {
+    std::string               name;   // canonical
+    HMODULE                   module = nullptr;
+    trinim::component::IComponent* instance = nullptr;
+};
 
-    print_banner();
-    trinim::log::info(std::string("server: ") + server.name + " (" + server.id + ")");
-    trinim::log::info(std::string("listen: ") + server.network_address + ":" + std::to_string(server.network_port));
+int usage() {
+    std::cerr <<
+R"(trinim-server — component loader for a TriniM dedicated server.
 
-    const fs::path base = gameplay_toml.parent_path();
-    const fs::path resources_dir =
-        gameplay.resources_dir.is_absolute() ? gameplay.resources_dir : (base.parent_path() / gameplay.resources_dir);
-    const auto resources = trinim::server::discover_resources(resources_dir);
+Usage:
+    trinim-server +exec server.cfg
 
-    trinim::log::info(std::string("resources at ") + resources_dir.string() +
-                      ": " + std::to_string(resources.size()) + " found");
-    for (const auto& r : resources) {
-        std::string perms;
-        for (const auto& p : r.declared_permissions) { if (!perms.empty()) perms += ","; perms += p; }
-        trinim::log::info("  - " + r.id + "  v" + r.version + "  perms=[" + perms + "]");
-    }
-
-    trinim::log::info("preflight OK — pass +exec server.cfg to actually bind endpoints");
-    return 0;
+Reads components.json next to the exe, loads every component, then hands
+server.cfg to trinim:server:main.
+)";
+    pause_for_user();
+    return 2;
 }
 
 }  // namespace
@@ -208,14 +130,108 @@ int run_toml(const fs::path& server_toml, const fs::path& gameplay_toml) {
 int main(int argc, char** argv) {
     struct PauseGuard { ~PauseGuard() { pause_for_user(); } } pause_guard;
 
-    if (argc <= 1) return usage();
+    // Unbuffered stdout so logs survive a hard kill in tests.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
 
-    const std::string a1 = argv[1];
-    if (a1 == "+exec" && argc >= 3) {
-        return run_cfg(fs::path(argv[2]));
+    if (argc < 2) return usage();
+
+    // Only mode: +exec <path>
+    std::string cfg_arg;
+    for (int i = 1; i < argc - 1; ++i) {
+        if (std::strcmp(argv[i], "+exec") == 0) { cfg_arg = argv[i + 1]; break; }
     }
-    if (argc == 3) {
-        return run_toml(fs::path(argv[1]), fs::path(argv[2]));
+    if (cfg_arg.empty()) return usage();
+
+    const std::string exe_dir  = absolute_exe_dir();
+    const fs::path    cfg_path = fs::path(cfg_arg).is_absolute() ? fs::path(cfg_arg) : (fs::current_path() / cfg_arg);
+
+    // components.json is read from (in order): next to cfg, next to exe.
+    fs::path components_path = cfg_path.parent_path() / "components.json";
+    if (!fs::exists(components_path)) components_path = fs::path(exe_dir) / "components.json";
+    if (!fs::exists(components_path)) {
+        std::cerr << "components.json not found beside server.cfg or trinim-server.exe\n";
+        return 1;
     }
-    return usage();
+
+    std::vector<std::string> component_list;
+    try {
+        std::ifstream f(components_path);
+        Json j; f >> j;
+        if (!j.is_array()) throw std::runtime_error("components.json must be a JSON array");
+        for (const auto& e : j) {
+            if (e.is_string()) component_list.push_back(e.get<std::string>());
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "components.json parse error: " << e.what() << "\n";
+        return 1;
+    }
+
+    LoaderContext ctx;
+    ctx.exe_dir_ = exe_dir;
+    for (int i = 1; i < argc; ++i) ctx.args.emplace_back(argv[i]);
+
+    std::cout << "----------------------------------------\n"
+              << " TriniM server loader                   \n"
+              << " components: " << component_list.size() << "   dir: " << exe_dir << "\n"
+              << "----------------------------------------\n";
+
+#ifdef _WIN32
+    ::SetConsoleCtrlHandler(console_ctrl, TRUE);
+#endif
+
+    std::vector<LoadedComponent> loaded;
+    loaded.reserve(component_list.size());
+
+    // -- load phase --
+    for (const auto& canonical : component_list) {
+        const std::string dll = dll_name(canonical);
+        const auto fullpath   = fs::path(exe_dir) / dll;
+        HMODULE module        = ::LoadLibraryW(fullpath.wstring().c_str());
+        if (!module) {
+            std::cerr << "warn   component '" << canonical << "' not loadable at "
+                      << fullpath.string() << " (code " << ::GetLastError() << ")\n";
+            continue;
+        }
+        auto create = reinterpret_cast<trinim::component::CreateComponentFn>(
+            ::GetProcAddress(module, "CreateComponent"));
+        if (!create) {
+            std::cerr << "warn   '" << canonical << "' has no CreateComponent export\n";
+            ::FreeLibrary(module);
+            continue;
+        }
+        trinim::component::IComponent* inst = create();
+        if (!inst) {
+            std::cerr << "warn   '" << canonical << "' CreateComponent returned null\n";
+            ::FreeLibrary(module);
+            continue;
+        }
+        if (!inst->initialize(&ctx)) {
+            std::cerr << "error  '" << canonical << "' initialize() failed\n";
+            ::FreeLibrary(module);
+            return 1;
+        }
+        loaded.push_back({canonical, module, inst});
+    }
+
+    // -- run phase --
+    auto* main_svc = reinterpret_cast<trinim::services::IServerMain*>(
+        ctx.get_service(trinim::services::kServerMain));
+    int rc = 0;
+    if (!main_svc) {
+        std::cerr << "error  trinim:server:main is missing — nothing to run\n";
+        rc = 1;
+    } else {
+        rc = main_svc->run_cfg(cfg_path.string().c_str());
+    }
+
+    // -- shutdown phase (reverse order) --
+    for (auto it = loaded.rbegin(); it != loaded.rend(); ++it) {
+        if (it->instance) it->instance->shutdown();
+    }
+    for (auto it = loaded.rbegin(); it != loaded.rend(); ++it) {
+        if (it->module) ::FreeLibrary(it->module);
+    }
+
+    return rc;
 }
