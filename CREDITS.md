@@ -52,6 +52,20 @@ here. Every entry below is at least MIT-compatible.
   user shared. Nothing from that prototype is in-tree — ours is a Rust/axum
   reimplementation.
 
+## D3D12 render hook (TriniHook)
+
+- **MinHook** (TsudaKageyu, BSD-2-Clause) — the detour library. Fetched via FetchContent.
+  https://github.com/TsudaKageyu/minhook
+- The "dummy swapchain to find `IDXGISwapChain::Present` in the vtable" pattern is public
+  domain through reference implementations we studied:
+  - [UniversalHookX](https://github.com/bruhmoment21/UniversalHookX) by bruhmoment21
+  - [D3D12Hook](https://github.com/lxfly2000/D3D12Hook) by lxfly2000
+  - [RenderHook](https://github.com/j0cb/RenderHook) by j0cb
+  - [hudhook](https://docs.rs/crate/hudhook) by veeenu (Rust reference)
+  - Dear ImGui's [example_win32_directx12/main.cpp](https://github.com/ocornut/imgui)
+  Our `d3d_overlay.cpp` is a fresh implementation of the same technique — dummy window,
+  dummy device, dummy swapchain, vtable slot 8 for Present. No code copied.
+
 ## In-game NUI components (future)
 
 - **@nf_shadcn/ui** (MIT) — shadcn components built for FiveM NUI / CEF 103. When we land

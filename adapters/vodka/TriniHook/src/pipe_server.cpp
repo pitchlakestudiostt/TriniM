@@ -211,6 +211,8 @@ void PipeServer::dispatch(const char* data, std::size_t len, GameBridge& bridge,
             reply["result"] = bridge.frame_counter();
         } else if (method == "game.info") {
             reply["result"] = bridge.game_info();
+        } else if (method == "game.d3d_info") {
+            reply["result"] = bridge.d3d_info();
         } else if (method == "game.draw_text") {
             bridge.draw_text(
                 args.value("text", std::string{}),

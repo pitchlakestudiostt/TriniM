@@ -1,4 +1,5 @@
 #include "game_bridge.hpp"
+#include "d3d_overlay.hpp"
 
 #include <windows.h>
 #include <psapi.h>
@@ -96,6 +97,14 @@ Json GameBridge::game_info() const {
         })},
         {"frame",   frame_.load(std::memory_order_relaxed)},
         {"modules", modules},
+    });
+}
+
+Json GameBridge::d3d_info() const {
+    auto& o = overlay();
+    return Json::object({
+        {"present_hook_installed", o.installed()},
+        {"frames_presented",       o.frames_presented()},
     });
 }
 

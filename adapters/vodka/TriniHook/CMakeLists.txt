@@ -2,6 +2,7 @@ add_library(TriniHook SHARED
   src/dllmain.cpp
   src/pipe_server.cpp
   src/game_bridge.cpp
+  src/d3d_overlay.cpp
 )
 
 set_target_properties(TriniHook PROPERTIES
@@ -17,6 +18,7 @@ target_include_directories(TriniHook PRIVATE
 
 target_link_libraries(TriniHook PRIVATE
   trinim_shared
+  minhook
 )
 
 if(MSVC)

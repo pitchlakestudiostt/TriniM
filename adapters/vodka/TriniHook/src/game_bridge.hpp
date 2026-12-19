@@ -28,6 +28,9 @@ public:
     // can show "yes — your hook is really running inside vodka.exe".
     nlohmann::json game_info() const;
 
+    // Per-API hook status: whether the D3D12 Present detour is live and its frame tally.
+    nlohmann::json d3d_info() const;
+
     std::uint64_t frame_counter() const { return frame_.load(std::memory_order_relaxed); }
     void          on_frame() { frame_.fetch_add(1, std::memory_order_relaxed); }
 

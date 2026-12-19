@@ -48,6 +48,15 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(nlohmann_json)
 
+# ---- MinHook — the detour library used by TriniHook's render hooks ----
+FetchContent_Declare(
+  minhook
+  GIT_REPOSITORY https://github.com/TsudaKageyu/minhook.git
+  GIT_TAG v1.3.4
+)
+set(MINHOOK_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(minhook)
+
 add_subdirectory(shared)
 add_subdirectory(components)
 add_subdirectory(server)

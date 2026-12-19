@@ -10,6 +10,7 @@
 
 #include "pipe_server.hpp"
 #include "game_bridge.hpp"
+#include "d3d_overlay.hpp"
 
 namespace {
 
@@ -20,7 +21,11 @@ std::unique_ptr<trinim::hook::PipeServer> g_server;
 DWORD WINAPI worker(LPVOID) {
     trinim::hook::GameBridge bridge;
     bridge.initialize();
+    // Install the D3D12 Present hook. Best-effort — if DXGI isn't loaded yet the hook
+    // just won't install and the pipe side keeps working.
+    trinim::hook::overlay().install(bridge);
     g_server->run(bridge);
+    trinim::hook::overlay().uninstall();
     return 0;
 }
 
