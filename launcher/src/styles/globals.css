@@ -1,0 +1,114 @@
+@import url("https://fonts.googleapis.com/css2?family=Inter:ital,wght@0,100..900;1,100..900&display=swap");
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  /* Tokens lifted verbatim from lunar_jobscreator — the "new-york" shadcn palette.
+     Keep this comment intact when you re-theme — these are design decisions, not accidents.
+     Light palette is here for completeness; the app ships with <html class="dark"> so this
+     path is currently unused. */
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 240 10% 3.9%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 10% 3.9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 10% 3.9%;
+    --primary: 240 5.9% 10%;
+    --primary-foreground: 0 0% 98%;
+    --secondary: 240 4.8% 95.9%;
+    --secondary-foreground: 240 5.9% 10%;
+    --muted: 240 4.8% 95.9%;
+    --muted-foreground: 240 3.8% 46.1%;
+    --accent: 240 4.8% 95.9%;
+    --accent-foreground: 240 5.9% 10%;
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 240 5.9% 90%;
+    --input: 240 5.9% 90%;
+    --ring: 240 5.9% 10%;
+    --radius: 0.5rem;
+  }
+
+  .dark {
+    --background: 240 2% 10%;
+    --foreground: 0 0% 98%;
+    --card: 240 2% 12.9%;
+    --card-foreground: 0 0% 98%;
+    --popover: 240 2% 10%;
+    --popover-foreground: 0 0% 98%;
+    --primary: 0 0% 98%;
+    --primary-foreground: 240 5.9% 10%;
+    --secondary: 240 3.7% 15.9%;
+    --secondary-foreground: 0 0% 98%;
+    --muted: 240 3.7% 15.9%;
+    --muted-foreground: 240 5% 64.9%;
+    --accent: 240 3.7% 15.9%;
+    --accent-foreground: 0 0% 98%;
+    --destructive: 0 62.8% 30.6%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 240 3.7% 25.9%;
+    --input: 240 3.7% 25.9%;
+    --ring: 240 4.9% 83.9%;
+
+    /* Lunar's "new / hot" orange, kept as RGB so we can use `rgb(var(--hot) / <alpha>)`. */
+    --hot: 249 115 22;
+  }
+
+  * {
+    @apply border-border;
+  }
+  html,
+  body,
+  #root {
+    @apply h-full;
+  }
+  body {
+    @apply bg-background text-foreground font-sans;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  /* Tauri drag region — the top bar lets you move the window. */
+  [data-tauri-drag-region] { -webkit-app-region: drag; }
+  [data-tauri-drag-region] button,
+  [data-tauri-drag-region] a,
+  [data-tauri-drag-region] input { -webkit-app-region: no-drag; }
+
+  /* Scrollbar: thin, lives inside the panel it belongs to. */
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: hsl(var(--border)); border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }
+  ::-webkit-scrollbar-thumb:hover { background: hsl(var(--muted-foreground) / 0.5); background-clip: content-box; border: 2px solid transparent; }
+  * { scrollbar-width: thin; scrollbar-color: hsl(var(--border)) transparent; }
+
+  /* Selection goes brand-primary because the primary IS our accent. */
+  ::selection { background: hsl(var(--primary) / 0.25); color: hsl(var(--foreground)); }
+
+  /* Default button/focus ring everywhere — matches lunar's quiet focus style. */
+  :focus-visible { outline: none; }
+}
+
+@layer components {
+  /* The one "material" treatment lunar uses: a subtle inset glow at the edges of surfaces,
+     giving cards and buttons a hint of volume without a drop shadow. */
+  .surface-inset {
+    box-shadow: inset 0 0 20px 20px rgb(35 35 35 / 0.16);
+  }
+
+  /* Monochrome "pro-tool" caption text — small, uppercase, wide letter spacing. */
+  .caption {
+    @apply text-[11px] uppercase tracking-[0.14em] text-muted-foreground font-medium;
+  }
+
+  /* Orange "hot/new" chip, straight from lunar — rgba 5% bg, 30% border, full-opacity fg. */
+  .chip-hot {
+    @apply inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-5;
+    background: rgb(var(--hot) / 0.08);
+    border-color: rgb(var(--hot) / 0.30);
+    color: rgb(var(--hot) / 1);
+  }
+}

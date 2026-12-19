@@ -1,0 +1,45 @@
+build/
+out/
+*.vs/
+.vscode/
+*.pdb
+*.ilk
+*.obj
+*.ipdb
+*.iobj
+*.user
+CMakeUserPresets.json
+# runtime state
+state/
+logs/
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+# secrets
+*.env
+*.pem
+*.key
+*.crt
+*.pfx
+# downloaded dependencies
+_deps/
+
+# launcher (Tauri + Vite + React)
+launcher/node_modules/
+launcher/dist/
+launcher/.vite/
+launcher/src-tauri/target/
+launcher/src-tauri/Cargo.lock
+launcher/package-lock.json
+launcher/pnpm-lock.yaml
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# never commit the strings dumps or scratch analysis
+notes/*.strings.txt

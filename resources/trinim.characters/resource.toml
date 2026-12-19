@@ -1,0 +1,8 @@
+[resource]
+id = "trinim.characters"
+name = "Login and characters (reference)"
+version = "0.1.0"
+description = "Character menu after login, creation, selection, switching; character_of(session) for other resources."
+scripts = ["main.lua"]
+config = "config.toml"
+permissions = ["sessions.read", "sessions.manage", "characters.manage", "characters.data", "commands.register"]

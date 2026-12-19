@@ -1,0 +1,75 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: native (${{ matrix.os }} / ${{ matrix.preset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+        preset: [msvc-release]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with: { arch: x64 }
+      - uses: lukka/get-cmake@latest
+      - name: configure
+        run: cmake --preset ${{ matrix.preset }}
+      - name: build
+        run: cmake --build --preset ${{ matrix.preset }}
+      - name: run server preflight
+        run: .\build\${{ matrix.preset }}\bin\trinim-server.exe data\server.toml data\gameplay.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.preset }}
+          path: |
+            build/${{ matrix.preset }}/bin/trinim-server.exe
+            build/${{ matrix.preset }}/bin/trinim-client.exe
+            build/${{ matrix.preset }}/bin/TriniHook.dll
+          if-no-files-found: error
+          retention-days: 7
+
+  launcher:
+    name: launcher (Tauri + Vite)
+    runs-on: windows-2022
+    needs: native
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri -> launcher/src-tauri/target
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: pnpm/action-setup@v4
+        with: { version: 11 }
+      - name: install deps
+        working-directory: launcher
+        run: pnpm install --frozen-lockfile=false
+      - name: frontend build
+        working-directory: launcher
+        run: pnpm build
+      - name: cargo check
+        working-directory: launcher/src-tauri
+        run: cargo check --release
+      - name: tauri build (no bundle)
+        working-directory: launcher
+        run: pnpm tauri build --no-bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-exe
+          path: launcher/src-tauri/target/release/trinim-launcher.exe
+          if-no-files-found: error
+          retention-days: 7

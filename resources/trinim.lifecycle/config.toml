@@ -1,0 +1,8 @@
+respawn_delay_ms = 8000
+
+[spawn_point]
+world = "1"
+x = 0.0
+y = 0.0
+z = 70.0
+heading = 0.0

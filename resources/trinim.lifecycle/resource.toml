@@ -1,0 +1,8 @@
+[resource]
+id = "trinim.lifecycle"
+name = "Player lifecycle (reference)"
+version = "0.1.0"
+description = "Death and respawn flow. Reschedules on activation if the character is still dead."
+scripts = ["main.lua"]
+config = "config.toml"
+permissions = ["sessions.read", "characters.read", "vitals.manage"]

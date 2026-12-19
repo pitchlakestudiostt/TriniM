@@ -1,0 +1,7 @@
+auto_create = true
+auto_select = true
+
+[default_appearance]
+schema = 1
+archetype = "citizen"
+skin_tone = 2

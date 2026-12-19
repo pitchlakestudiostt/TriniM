@@ -1,0 +1,61 @@
+[gameplay]
+server_id = "trinim-dev-freeroam"
+database = "state/gameplay.db"
+resources = "resources"
+authentication = "dev"
+require_character_to_move = true
+max_characters = 2
+duplicate_login = "reject"
+appearance_file = "data/runtime-capabilities.json"
+
+[auth]
+issuer = "https://auth-staging.trinim.local"
+
+[listing]
+region = "local"
+mode = "freeroam"
+tags = ["private", "development"]
+visibility = "private"
+
+[limits]
+commands_per_second = 5
+command_burst = 10
+login_attempts = 3
+
+[player_commands]
+allowed = ["characters", "character-create", "character-select", "character-menu"]
+no_session = []
+
+[grants]
+"trinim.characters" = ["sessions.read", "sessions.manage", "characters.manage", "characters.data", "commands.register"]
+"trinim.lifecycle"  = ["sessions.read", "characters.read", "vitals.manage"]
+
+[character_appearance]
+catalogue_file = "data/runtime-capabilities.json"
+client_catalogue_etag = "0000000000000000"
+reportable_base_models = []
+
+[ui]
+profile = "freeroam"
+resources = ["hud", "notifications", "character"]
+hud_modules = ["vitals", "vehicle"]
+
+[world]
+start_hour = 12
+start_minute = 0
+time_scale = 1.0
+
+[world.capabilities]
+clock = true
+density_channels = []
+weathers = []
+
+[instances]
+default_instance = "world"
+
+[vehicles]
+track_driver_pose = false
+driver_wrecks = false
+
+[combat]
+# off until adapter + vitals service are wired

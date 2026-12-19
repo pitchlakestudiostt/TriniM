@@ -1,0 +1,22 @@
+[server]
+id = "trinim-dev-freeroam"
+name = "TriniM Dev Freeroam"
+description = "Development server for TriniM"
+max_players = 8
+state_directory = "state"
+autostart_resources = true
+
+[network]
+address = "127.0.0.1"
+port = 30120
+
+[access]
+allowlist = false
+maintenance = false
+
+[logging]
+level = "info"
+directory = "logs"
+
+[management_api]
+enabled = false

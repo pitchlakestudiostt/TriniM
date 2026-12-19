@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.ps1    text eol=crlf
+*.bat    text eol=crlf
+*.cmd    text eol=crlf
+*.{cpp,hpp,c,h,rs,ts,tsx,js,jsx,css,md,yml,yaml,json,toml,lua} text eol=lf
+*.{png,ico,webp,jpg,jpeg,gif} binary
+*.{dll,exe,pdb,obj,lib}       binary
