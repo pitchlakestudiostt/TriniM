@@ -1,19 +1,19 @@
-// Vodka integration — detection, verification, launch.
+// Vodka integration — detection, verification, async launch.
 //
 // vodka's documented launch form (from its README) is:
 //
 //     vodka.exe run <game.exe> --execute --console series-s
 //
-// This module replicates that call verbatim, plus:
-//   * walks the user's well-known folders to find vodka-win64
-//   * walks common Xbox Series install paths for game_scarlett_master.exe
-//   * verifies each exe exists and is a real PE32+ before launch
-//   * reads vodka's version from CHANGELOG.md
-//   * drops TriniHook.dll into <vodka>\mods\ so the in-process bridge comes online
-//   * returns rich diagnostics on every failure path
+// This module replicates that call, verifies both binaries are real PE32+ before spawn,
+// drops TriniHook.dll into <vodka>\mods\ so the in-process bridge comes online, and
+// returns the live tokio::process::Child so the launcher can watch for exit.
 
 use serde::{Deserialize, Serialize};
-use std::{fs, path::{Path, PathBuf}};
+use std::{fs, path::{Path, PathBuf}, process::Stdio};
+use tokio::process::{Child, Command};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 const VODKA_FILES: &[&str] = &["vodka.exe", "vodka-launcher.exe", "CHANGELOG.md", "README.md"];
 
@@ -31,42 +31,29 @@ pub struct VodkaInfo {
 
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
 pub struct GameInfo {
-    pub path:        Option<String>,    // folder containing game_scarlett_master.exe
-    pub exe:         Option<String>,    // full path to game_scarlett_master.exe
-    pub exe_size:    Option<u64>,
-    pub detected:    bool,
-    pub error:       Option<String>,
+    pub path:     Option<String>,
+    pub exe:      Option<String>,
+    pub exe_size: Option<u64>,
+    pub detected: bool,
+    pub error:    Option<String>,
 }
 
 pub fn detect_vodka(candidate_dirs: &[PathBuf]) -> Option<VodkaInfo> {
     for dir in candidate_dirs {
         if !dir.is_dir() { continue; }
-        // vodka.exe is the only thing we really need to call it a vodka install.
         let vodka_exe = dir.join("vodka.exe");
         if !vodka_exe.is_file() { continue; }
 
         let (probe_ok, probe_error) = verify_pe(&vodka_exe);
         let exe_size = fs::metadata(&vodka_exe).ok().map(|m| m.len());
-
-        let changelog = dir.join("CHANGELOG.md");
-        let version = read_version(&changelog);
+        let version = read_version(&dir.join("CHANGELOG.md"));
         let mods_dir = dir.join("mods");
         let _ = fs::create_dir_all(&mods_dir);
 
         let marker_present = VODKA_FILES.iter().filter(|f| dir.join(f).exists()).count();
-        if marker_present < 2 {
-            // Looks like just an isolated vodka.exe — still accept it but warn in diag.
-            return Some(VodkaInfo {
-                path:         Some(dir.display().to_string()),
-                version,
-                exe:          Some(vodka_exe.display().to_string()),
-                exe_size,
-                has_launcher: dir.join("vodka-launcher.exe").is_file(),
-                mods_dir:     Some(mods_dir.display().to_string()),
-                probe_ok,
-                probe_error:  probe_error.or(Some("suspicious layout — only vodka.exe present".into())),
-            });
-        }
+        let probe_error = if marker_present < 2 {
+            probe_error.or(Some("suspicious layout — only vodka.exe present".into()))
+        } else { probe_error };
 
         return Some(VodkaInfo {
             path:         Some(dir.display().to_string()),
@@ -87,11 +74,10 @@ pub fn detect_game(candidate_dirs: &[PathBuf]) -> GameInfo {
         if !dir.is_dir() { continue; }
         let exe = dir.join("game_scarlett_master.exe");
         if exe.is_file() {
-            let size = fs::metadata(&exe).ok().map(|m| m.len());
             return GameInfo {
                 path:     Some(dir.display().to_string()),
                 exe:      Some(exe.display().to_string()),
-                exe_size: size,
+                exe_size: fs::metadata(&exe).ok().map(|m| m.len()),
                 detected: true,
                 error:    None,
             };
@@ -116,9 +102,8 @@ pub fn well_known_vodka_locations() -> Vec<PathBuf> {
             home.join("Documents").join("vodka-win64"),
         ]);
     }
-    if let Some(pf)   = std::env::var_os("ProgramFiles")       { out.push(PathBuf::from(pf).join("VODKA")); }
-    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)")  { out.push(PathBuf::from(pf86).join("VODKA")); }
-    // Also scan root drives for a top-level vodka-win64 — some users drop it on D:\ or F:\
+    if let Some(pf)   = std::env::var_os("ProgramFiles")      { out.push(PathBuf::from(pf).join("VODKA")); }
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") { out.push(PathBuf::from(pf86).join("VODKA")); }
     for letter in ['C', 'D', 'E', 'F', 'G', 'H'] {
         out.push(PathBuf::from(format!("{letter}:\\vodka-win64")));
         out.push(PathBuf::from(format!("{letter}:\\VODKA")));
@@ -127,7 +112,6 @@ pub fn well_known_vodka_locations() -> Vec<PathBuf> {
 }
 
 pub fn well_known_game_locations() -> Vec<PathBuf> {
-    // Xbox Series title is installed under various paths depending on the source.
     let mut out = Vec::new();
     if let Some(home) = dirs::home_dir() {
         out.extend([
@@ -159,14 +143,12 @@ fn read_version(changelog: &Path) -> Option<String> {
     None
 }
 
-/// Basic PE verification: open file, check DOS stub signature, follow e_lfanew to the
-/// NT signature. Doesn't verify sections — just makes sure this is a Windows exe at all.
 fn verify_pe(path: &Path) -> (bool, Option<String>) {
     let mut data = match fs::read(path) {
         Ok(d) => d,
         Err(e) => return (false, Some(format!("read failed: {e}"))),
     };
-    data.truncate(1024); // we only need the headers
+    data.truncate(1024);
     if data.len() < 64 { return (false, Some("file too small".into())); }
     if &data[0..2] != b"MZ" { return (false, Some("not a DOS/PE image".into())); }
     let e_lfanew = u32::from_le_bytes([data[60], data[61], data[62], data[63]]) as usize;
@@ -198,8 +180,8 @@ pub enum LaunchError {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LaunchArgs {
     pub vodka_path: String,
-    pub game_exe:   String,     // either a folder or the exe itself
-    pub console:    String,     // "series-s" or "series-x"
+    pub game_exe:   String,
+    pub console:    String,
     pub hook_dll:   Option<String>,
 }
 
@@ -212,7 +194,9 @@ pub struct LaunchResult {
     pub console:     String,
 }
 
-pub fn launch(args: &LaunchArgs) -> Result<LaunchResult, LaunchError> {
+/// Returns both the serialisable LaunchResult AND the live Child so the caller can
+/// watch its exit. Dropping the Child does NOT kill vodka (we don't set kill_on_drop).
+pub fn launch(args: &LaunchArgs) -> Result<(LaunchResult, Child), LaunchError> {
     let vodka_dir = PathBuf::from(&args.vodka_path);
     let vodka_exe = vodka_dir.join("vodka.exe");
 
@@ -220,7 +204,6 @@ pub fn launch(args: &LaunchArgs) -> Result<LaunchResult, LaunchError> {
     let (ok, why) = verify_pe(&vodka_exe);
     if !ok { return Err(LaunchError::VodkaBad(why.unwrap_or_default())); }
 
-    // Resolve the game exe — either the file directly, or a folder containing it.
     let mut game_exe_path = PathBuf::from(&args.game_exe);
     if game_exe_path.is_dir() {
         game_exe_path = game_exe_path.join("game_scarlett_master.exe");
@@ -229,7 +212,6 @@ pub fn launch(args: &LaunchArgs) -> Result<LaunchResult, LaunchError> {
     let (ok, why) = verify_pe(&game_exe_path);
     if !ok { return Err(LaunchError::GameBad(why.unwrap_or_default())); }
 
-    // Drop the hook DLL into vodka's mods/ so the loader picks it up on PROCESS_ATTACH.
     let mut hook_copied = false;
     if let Some(hook) = &args.hook_dll {
         let hook_src = PathBuf::from(hook);
@@ -241,30 +223,36 @@ pub fn launch(args: &LaunchArgs) -> Result<LaunchResult, LaunchError> {
         hook_copied = true;
     }
 
-    // Build the exact CLI vodka's own launcher uses.
     let console = if args.console.is_empty() { "series-s" } else { &args.console };
-    let mut cmd = std::process::Command::new(&vodka_exe);
+    let mut cmd = Command::new(&vodka_exe);
     cmd.current_dir(&vodka_dir)
        .arg("run").arg(&game_exe_path)
        .arg("--execute")
        .arg("--console").arg(console);
-
-    // Mirror the stable env vars SixM/skuza use. vodka ignores unknowns.
-    cmd.env("LARP_SAFE_MODE", "0");
-    cmd.env("LARP_HDR_REFRESH", "1");
+    cmd.env("LARP_SAFE_MODE", "0").env("LARP_HDR_REFRESH", "1");
+    cmd.stdin(Stdio::null());
+    // vodka writes a lot to stdout; let it inherit so logs land in the launcher's console
+    // when run from one, otherwise it's fine either way.
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0); // no CREATE_NO_WINDOW — vodka opens its own console per README
 
     let child = cmd.spawn().map_err(LaunchError::Spawn)?;
-    Ok(LaunchResult {
-        pid:        child.id(),
-        vodka_exe:  vodka_exe.display().to_string(),
-        game_exe:   game_exe_path.display().to_string(),
-        hook_copied,
-        console:    console.into(),
-    })
+    let pid = child.id().unwrap_or(0);
+    Ok((
+        LaunchResult {
+            pid,
+            vodka_exe:  vodka_exe.display().to_string(),
+            game_exe:   game_exe_path.display().to_string(),
+            hook_copied,
+            console:    console.into(),
+        },
+        child,
+    ))
 }
 
-/// One-shot "does vodka actually run?" probe: invokes `vodka.exe config` which the README
-/// documents as a cheap command that prints resolved data/cache paths and returns.
+/// One-shot "does vodka actually run?" probe: invokes `vodka.exe config` which the
+/// README documents as a cheap command that prints resolved data/cache paths and returns.
 pub fn test_vodka(vodka_path: &str) -> Result<String, String> {
     let vodka_dir = PathBuf::from(vodka_path);
     let vodka_exe = vodka_dir.join("vodka.exe");

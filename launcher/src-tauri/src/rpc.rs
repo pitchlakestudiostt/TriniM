@@ -257,7 +257,7 @@ pub async fn launcher_request(
                 found
             };
 
-            let launch_res = match (vodka_path.clone(), game_exe.clone()) {
+            let launch_pair = match (vodka_path.clone(), game_exe.clone()) {
                 (Some(vp), Some(ge)) => {
                     notify(&app, "Spawning vodka.exe", Some(&format!("vodka.exe run {ge} --execute --console series-s")), "loading", Some("connect-stage"));
                     match vodka::launch(&vodka::LaunchArgs {
@@ -266,7 +266,7 @@ pub async fn launcher_request(
                         console:    "series-s".into(),
                         hook_dll,
                     }) {
-                        Ok(r) => Some(r),
+                        Ok(pair) => Some(pair),
                         Err(e) => {
                             stage(&app, &state, "failed", Some(format!("vodka launch: {e}"))).await;
                             notify(&app, "Vodka launch failed", Some(&e.to_string()), "error", Some("connect-stage"));
@@ -286,10 +286,35 @@ pub async fn launcher_request(
                 }
             };
 
-            let pid = launch_res.as_ref().map(|r| r.pid);
-            if let Some(r) = &launch_res {
+            let pid = launch_pair.as_ref().map(|(r, _)| r.pid);
+            if let Some((r, _)) = &launch_pair {
                 let desc = format!("PID {} · hook_copied={} · {}", r.pid, r.hook_copied, r.game_exe);
                 notify(&app, "vodka started", Some(&desc), "success", Some("connect-stage"));
+            }
+
+            // Watch vodka — when it exits, flip state to disconnected and bring the
+            // trinim-client down with it.
+            if let Some((_, mut vodka_child)) = launch_pair {
+                let state_watch = state.inner.clone();
+                let kill_watch  = state.client_kill.clone();
+                let app_watch   = app.clone();
+                tokio::spawn(async move {
+                    let status = vodka_child.wait().await.ok();
+                    let mut s = state_watch.lock().await;
+                    if s.connection.state != "disconnected" && s.connection.state != "failed" {
+                        s.connection.state = "disconnected".into();
+                        s.connection.message = Some(match &status {
+                            Some(st) => format!("vodka.exe exited ({:?})", st.code()),
+                            None     => "vodka.exe exited".into(),
+                        });
+                    }
+                    emit_update_state(&app_watch, &*s);
+                    drop(s);
+                    // Also stop the companion client if it's still attached.
+                    let tx = kill_watch.lock().await.take();
+                    if let Some(tx) = tx { let _ = tx.send(()); }
+                    notify(&app_watch, "Game exited", Some("vodka.exe closed"), "info", Some("vodka-exit"));
+                });
             }
 
             // --- bridge: launch trinim-client and pipe its JSON events to the UI ----
@@ -619,6 +644,35 @@ async fn handle_client_event(
             s.connection.state = "disconnected".into();
             s.connection.message = msg.get("reason").and_then(|v| v.as_str()).map(|s| s.to_string());
             emit_update_state(app, &*s);
+        }
+        "hook.attaching" => {
+            let pid = msg.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+            notify(app, "Attaching to hook", Some(&format!("game PID {pid}")), "loading", Some("hook-attach"));
+        }
+        "hook.attached" => {
+            let pid = msg.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+            notify(app, "TriniHook attached", Some(&format!("game PID {pid}")), "success", Some("hook-attach"));
+        }
+        "hook.attach_failed" => {
+            let err = msg.get("error").and_then(|v| v.as_str()).unwrap_or("?");
+            notify(app, "Hook attach failed", Some(err), "warn", Some("hook-attach"));
+        }
+        "hook" => {
+            // Payload is the inner frame the hook sent us. hook.hello is the first one.
+            if let Some(ev) = msg.get("event") {
+                let hook_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if hook_type == "hook.hello" {
+                    let pid  = ev.get("pid").map(|v| v.to_string()).unwrap_or_default();
+                    let host = ev.get("game").and_then(|g| g.get("module")).and_then(|v| v.as_str()).unwrap_or("?");
+                    notify(app, "Hook says hi", Some(&format!("pid={pid} host={host}")), "info", Some("hook-hello"));
+                } else if ev.get("id").is_some() && ev.get("result").is_some() {
+                    // Replies to our requests (ping / game.info / etc.). Surface the
+                    // host module so the user sees real evidence.
+                    if let Some(host) = ev.get("result").and_then(|r| r.get("host")).and_then(|h| h.get("module")).and_then(|v| v.as_str()) {
+                        notify(app, "Hook game.info", Some(host), "info", Some("hook-game-info"));
+                    }
+                }
+            }
         }
         _ => {}
     }

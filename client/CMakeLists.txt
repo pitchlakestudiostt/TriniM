@@ -2,6 +2,7 @@ add_executable(trinim_client
   src/main.cpp
   src/cli.cpp
   src/net.cpp
+  src/pipe_client.cpp
 )
 set_target_properties(trinim_client PROPERTIES OUTPUT_NAME "trinim-client")
 

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace trinim::hook {
@@ -12,59 +13,100 @@ using Json = nlohmann::json;
 namespace {
 
 std::string lower(std::string s) {
-  for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return s;
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
 }
 
-bool looks_like_host(const char* name) {
-  // The vodka wrapper is called `vodka.exe` on disk; the Xbox Series title is whatever the
-  // user bought, but its known names end in `.exe`. We fingerprint the loaded binaries so
-  // the launcher-side host matrix can match against its known-host-builds.json.
-  auto n = lower(name ? name : "");
-  return n.find("vodka") != std::string::npos
-      || n.find("larp") != std::string::npos
-      || n.find("game_scarlett_master") != std::string::npos;
+bool looks_like_host(const std::string& lname) {
+    return lname.find("vodka") != std::string::npos
+        || lname.find("larp")  != std::string::npos
+        || lname.find("game_scarlett_master") != std::string::npos;
+}
+
+std::string current_exe_path() {
+    char buf[MAX_PATH] = {};
+    const DWORD n = ::GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    return (n > 0) ? std::string(buf, buf + n) : std::string{};
 }
 
 }  // namespace
 
 void GameBridge::initialize() {
-  HMODULE mods[256] = {};
-  DWORD needed = 0;
-  HANDLE self = GetCurrentProcess();
-  if (!EnumProcessModules(self, mods, sizeof(mods), &needed)) return;
-  const auto count = needed / sizeof(HMODULE);
-  for (DWORD i = 0; i < count; ++i) {
-    char name[MAX_PATH] = {};
-    if (!GetModuleBaseNameA(self, mods[i], name, sizeof(name))) continue;
-    if (!looks_like_host(name)) continue;
-    MODULEINFO info = {};
-    if (!GetModuleInformation(self, mods[i], &info, sizeof(info))) continue;
-    host_module_name_ = name;
-    host_module_base_ = reinterpret_cast<std::uint64_t>(info.lpBaseOfDll);
-    host_module_size_ = info.SizeOfImage;
-    break;
-  }
+    exe_path_ = current_exe_path();
+
+    HMODULE mods[512] = {};
+    DWORD needed = 0;
+    HANDLE self = ::GetCurrentProcess();
+    if (!::EnumProcessModules(self, mods, sizeof(mods), &needed)) return;
+    const auto count = needed / sizeof(HMODULE);
+
+    for (DWORD i = 0; i < count; ++i) {
+        char base[MAX_PATH] = {};
+        char full[MAX_PATH] = {};
+        if (!::GetModuleBaseNameA(self, mods[i], base, sizeof(base))) continue;
+        ::GetModuleFileNameExA(self, mods[i], full, sizeof(full));
+        MODULEINFO info = {};
+        if (!::GetModuleInformation(self, mods[i], &info, sizeof(info))) continue;
+
+        ModuleEntry e;
+        e.name      = base;
+        e.full_path = full;
+        e.base      = reinterpret_cast<std::uint64_t>(info.lpBaseOfDll);
+        e.size      = info.SizeOfImage;
+        modules_.push_back(std::move(e));
+
+        if (host_module_name_.empty() && looks_like_host(lower(base))) {
+            host_module_name_ = base;
+            host_module_base_ = reinterpret_cast<std::uint64_t>(info.lpBaseOfDll);
+            host_module_size_ = info.SizeOfImage;
+        }
+    }
+
+    // Deterministic ordering for diagnostics.
+    std::sort(modules_.begin(), modules_.end(),
+              [](const ModuleEntry& a, const ModuleEntry& b) { return a.name < b.name; });
 }
 
 Json GameBridge::game_fingerprint() const {
-  return Json::object({
-    {"module", host_module_name_},
-    {"base",   host_module_base_},
-    {"size",   host_module_size_},
-  });
+    return Json::object({
+        {"module", host_module_name_},
+        {"base",   host_module_base_},
+        {"size",   host_module_size_},
+        {"exe",    exe_path_},
+    });
 }
 
-void GameBridge::draw_text(const std::string& /*text*/, float /*x*/, float /*y*/) {
-  // Real draw-text requires either a hook into the game's text renderer or a presented D3D
-  // overlay. Both land in the next adapter pass. The call is accepted (returns true) so
-  // the companion client can test the pipeline end-to-end.
+Json GameBridge::game_info() const {
+    Json modules = Json::array();
+    for (const auto& m : modules_) {
+        modules.push_back(Json::object({
+            {"name", m.name},
+            {"base", m.base},
+            {"size", m.size},
+            {"path", m.full_path},
+        }));
+    }
+    return Json::object({
+        {"pid",    static_cast<unsigned long>(::GetCurrentProcessId())},
+        {"exe",    exe_path_},
+        {"host",   Json::object({
+            {"module", host_module_name_},
+            {"base",   host_module_base_},
+            {"size",   host_module_size_},
+        })},
+        {"frame",   frame_.load(std::memory_order_relaxed)},
+        {"modules", modules},
+    });
+}
+
+void GameBridge::draw_text(const std::string&, float, float) {
+    // Draw-text is a game-side render hook. Needs a D3D11/12 present hook before the
+    // right overlay implementation can live here. The call is accepted (returns success)
+    // so the pipeline can be exercised end-to-end today.
 }
 
 Json GameBridge::call_native(std::uint64_t hash, const Json& /*args*/) {
-  // Native dispatch isn't bound yet. Returning a structured refusal lets the companion
-  // decide whether to retry later or surface it to the user.
-  throw std::runtime_error("native-not-bound:" + std::to_string(hash));
+    throw std::runtime_error("native-not-bound:" + std::to_string(hash));
 }
 
 }  // namespace trinim::hook

@@ -6,6 +6,7 @@
 
 #include "cli.hpp"
 #include "net.hpp"
+#include "pipe_client.hpp"
 
 #include <protocol/messages.hpp>
 
@@ -167,8 +168,32 @@ Without arguments this is a no-op CLI.
                 {"larp_pid", cli.game_pid.value_or(0)},
                 {"has_token", !login_token.empty()} });
 
-    // Reader thread. Calls mark_stopped() on exit.
-    std::thread reader([&]{ conn.run_blocking(); });
+    // Hook pipe: if the launcher passed a game pid, try attaching to the in-process
+    // extension. Runs in its own threads — doesn't block connect-to-server.
+    std::unique_ptr<trinim::client::HookBridge> hook;
+    std::thread hook_reader;
+    std::thread hook_connector;
+    if (cli.game_pid.has_value() && *cli.game_pid != 0) {
+        hook = std::make_unique<trinim::client::HookBridge>([&](const auto& ev) {
+            // Each frame surfaces on stdout as {"type":"hook", "event": ...} so the
+            // launcher can show real evidence we're inside the game.
+            emit({ {"type", "hook"}, {"event", ev} });
+        });
+        const unsigned long pid = *cli.game_pid;
+        hook_connector = std::thread([&, pid]{
+            std::string err;
+            emit({ {"type", "hook.attaching"}, {"pid", pid} });
+            if (hook->connect(pid, 30000, err)) {
+                emit({ {"type", "hook.attached"}, {"pid", pid} });
+                // Kick off a game.info request so the user sees real module data.
+                hook->send({ {"method", "game.info"}, {"id", 1} });
+                hook->send({ {"method", "ping"},      {"id", 2} });
+                hook_reader = std::thread([&]{ hook->run_blocking(); });
+            } else {
+                emit({ {"type", "hook.attach_failed"}, {"pid", pid}, {"error", err} });
+            }
+        });
+    }
 
     // Pinger: every 5 s. Wakes early on close via wait_for_stop so shutdown is prompt.
     std::thread pinger([&]{
@@ -197,15 +222,20 @@ Without arguments this is a no-op CLI.
         });
     }
 
+    // Reader thread for the TCP connection.
+    std::thread reader_tcp([&]{ conn.run_blocking(); });
+
     // Main waits on the Connection's stop signal — one-shot, no polling.
     conn.wait_for_stop(static_cast<unsigned>(cli.timeout_ms.value_or(0)) ? *cli.timeout_ms : 60u * 60u * 1000u);
     conn.close();
+    if (hook) hook->close();
 
-    if (reader.joinable()) reader.join();
-    if (pinger.joinable()) pinger.join();
+    if (reader_tcp.joinable())    reader_tcp.join();
+    if (pinger.joinable())        pinger.join();
+    if (hook_connector.joinable()) hook_connector.join();
+    if (hook_reader.joinable())   hook_reader.join();
     if (stdin_reader.joinable()) {
 #ifdef _WIN32
-        // getline on stdin may be blocked; close stdin so the thread wakes.
         HANDLE in = ::GetStdHandle(STD_INPUT_HANDLE);
         if (in) ::CancelIoEx(in, nullptr);
 #endif
