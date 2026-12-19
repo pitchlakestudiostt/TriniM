@@ -45,6 +45,13 @@ here. Every entry below is at least MIT-compatible.
   bundle (shadcn tokens, Inter font, Radix usage) to calibrate visual grammar. No code
   copied.
 
+## Directory service
+
+- Directory service shape (POST announce / GET servers / TTL expiry / secret-gated
+  mutation) follows the pattern described by a ChatGPT-produced Node.js prototype the
+  user shared. Nothing from that prototype is in-tree — ours is a Rust/axum
+  reimplementation.
+
 ## In-game NUI components (future)
 
 - **@nf_shadcn/ui** (MIT) — shadcn components built for FiveM NUI / CEF 103. When we land

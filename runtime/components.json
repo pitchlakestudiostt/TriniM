@@ -18,5 +18,6 @@
   "trinim:server:gui",
   "trinim:devtools",
   "http:client",
+  "trinim:directory:client",
   "trinim:server:main"
 ]

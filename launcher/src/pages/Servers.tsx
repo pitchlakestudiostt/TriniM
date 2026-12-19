@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Play, Star, RefreshCw, Search, Plus, Trash2, Globe } from 'lucide-react';
+import { Play, Star, RefreshCw, Search, Plus, Trash2, Globe, Network, Download } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -30,6 +30,7 @@ export function Servers() {
   const [joiningId, setJoiningId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [browseOpen, setBrowseOpen] = useState(false);
 
   // Background re-probe every 30 s so player counts aren't stale.
   useEffect(() => {
@@ -99,6 +100,9 @@ export function Servers() {
       >
         <Button size="sm" variant="outline" onClick={doRefresh} disabled={refreshing}>
           {refreshing ? <Spinner /> : <RefreshCw />} Refresh
+        </Button>
+        <Button size="sm" variant="outline" onClick={() => setBrowseOpen(true)}>
+          <Network /> Browse directory
         </Button>
         <Button size="sm" onClick={() => setAddOpen(true)}><Plus /> Add server</Button>
       </SectionHead>
@@ -174,8 +178,138 @@ export function Servers() {
         </CardContent>
       </Card>
 
-      <AddServerDialog open={addOpen} onOpenChange={setAddOpen} />
+      <AddServerDialog     open={addOpen}    onOpenChange={setAddOpen} />
+      <BrowseDirectoryDialog open={browseOpen} onOpenChange={setBrowseOpen} />
     </div>
+  );
+}
+
+type DirectoryServer = {
+  id: string;
+  hostname: string;
+  description?: string;
+  host: string;
+  port: number;
+  mode?: string;
+  game?: string;
+  capacity?: number;
+  players?: number;
+  protocol?: string;
+};
+
+function BrowseDirectoryDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+  const refresh = useAppStore((s) => s.refresh);
+  const [url,  setUrl]  = useState('http://127.0.0.1:30200');
+  const [list, setList] = useState<DirectoryServer[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err,  setErr]  = useState<string | null>(null);
+  const [addingId, setAddingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) { setList(null); setErr(null); setBusy(false); setAddingId(null); }
+  }, [open]);
+
+  async function doFetch() {
+    const u = url.trim(); if (!u) return;
+    setBusy(true); setErr(null); setList(null);
+    try {
+      const r = await bridge.request<{ ok: boolean; error?: string; servers?: DirectoryServer[] }>(
+        'launcher.directory_fetch', { url: u, timeout_ms: 5000 });
+      if (r.ok) setList(r.servers ?? []);
+      else setErr(r.error ?? 'fetch failed');
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function addOne(sv: DirectoryServer) {
+    setAddingId(sv.id);
+    try {
+      await bridge.request('launcher.add_server', {
+        address: `${sv.host}:${sv.port}`,
+        name: sv.hostname,
+      });
+      await refresh();
+      notify.success(`Added ${sv.hostname}`);
+    } catch (e: unknown) {
+      notify.error('Add failed', { description: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setAddingId(null);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Browse directory</DialogTitle>
+          <DialogDescription>
+            Point the launcher at a <code className="font-mono text-foreground/80">trinim-directory</code>
+            service. It'll pull every server that announced itself in the last 90 s.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="flex gap-2">
+          <input
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') doFetch(); }}
+            placeholder="http://directory.example.com:30200"
+            className="flex-1 h-9 px-3 rounded-md border border-input bg-background text-[13px] font-mono placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          />
+          <Button size="sm" variant="outline" onClick={doFetch} disabled={busy || !url.trim()}>
+            {busy ? <Spinner /> : <Download />} Fetch
+          </Button>
+        </div>
+
+        {err && (
+          <Card>
+            <CardContent className="p-3 text-[12.5px]">
+              <Badge variant="bad">fetch failed</Badge>
+              <div className="mt-1 text-muted-foreground font-mono text-[11.5px]">{err}</div>
+            </CardContent>
+          </Card>
+        )}
+
+        {list !== null && !err && (
+          <div className="rounded-md border border-border max-h-[380px] overflow-auto">
+            {list.length === 0 && (
+              <div className="p-8 text-center text-muted-foreground text-[13px]">
+                No live servers.
+              </div>
+            )}
+            <table className="w-full text-[13px]">
+              <tbody>
+                {list.map((sv) => (
+                  <tr key={sv.id} className="border-b border-border/60 last:border-b-0">
+                    <td className="px-3 py-2.5">
+                      <div className="font-medium">{sv.hostname}</div>
+                      <div className="text-[11.5px] text-muted-foreground font-mono">{sv.host}:{sv.port}</div>
+                      {sv.description && <div className="text-[11.5px] text-muted-foreground mt-0.5 line-clamp-1">{sv.description}</div>}
+                    </td>
+                    <td className="px-3 py-2.5 tabular-nums"><Badge variant="muted">{sv.mode ?? 'freeroam'}</Badge></td>
+                    <td className="px-3 py-2.5 tabular-nums text-[12px] text-muted-foreground">
+                      {sv.players ?? 0}/{sv.capacity ?? '?'}
+                    </td>
+                    <td className="pr-3 py-2.5 text-right">
+                      <Button size="sm" onClick={() => addOne(sv)} disabled={addingId !== null}>
+                        {addingId === sv.id ? <Spinner /> : <Plus />} Add
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>Close</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

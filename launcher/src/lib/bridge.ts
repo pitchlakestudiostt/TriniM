@@ -18,6 +18,7 @@ export type LauncherMethod =
   | 'launcher.remove_server'
   | 'launcher.favourite'
   | 'launcher.probe_server'
+  | 'launcher.directory_fetch'
   | 'launcher.connect'
   | 'launcher.disconnect'
   | 'launcher.connection'

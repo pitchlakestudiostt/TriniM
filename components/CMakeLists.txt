@@ -29,6 +29,7 @@ add_subdirectory(trinim.resources.metadata.lua)
 add_subdirectory(trinim.resources.core)
 add_subdirectory(trinim.server.main)
 add_subdirectory(trinim.server.net)
+add_subdirectory(trinim.directory.client)
 
 # Stub components (typed placeholders; load + log + export GetComponent)
 add_subdirectory(vfs.core)

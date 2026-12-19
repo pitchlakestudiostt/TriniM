@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
 use tauri::{Emitter, State};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
@@ -46,6 +46,59 @@ fn split_addr(raw: &str) -> Result<(String, u16), String> {
         Ok((h.to_string(), port))
     } else {
         Ok((t.to_string(), 30120))
+    }
+}
+
+/// Parse a `http://host[:port][/path]` URL into its parts.
+fn split_url(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url.strip_prefix("http://").ok_or("only http:// is supported")?;
+    let (hp, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None    => (rest, "/"),
+    };
+    let (host, port) = match hp.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "bad port")?),
+        None         => (hp.to_string(), 80),
+    };
+    if host.is_empty() { return Err("missing host".into()); }
+    Ok((host, port, path.to_string()))
+}
+
+/// Minimal HTTP/1.1 GET of a JSON endpoint. Dependency-free so we don't drag reqwest
+/// into the launcher just for this. Reads up to 128 KiB of the response body.
+async fn fetch_directory(url: &str, http_timeout: Duration) -> Result<Vec<serde_json::Value>, String> {
+    let fut = async move {
+        let (host, port, path) = split_url(url).map_err(|e| e.to_string())?;
+        let addr = format!("{host}:{port}");
+        let mut stream = TcpStream::connect(&addr).await.map_err(|e| e.to_string())?;
+        let full_path = if path.is_empty() || path == "/" { "/v1/servers".to_string() } else {
+            if path.ends_with("/v1/servers") { path } else { format!("{}/v1/servers", path.trim_end_matches('/')) }
+        };
+        let req = format!(
+            "GET {full_path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: trinim-launcher/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut buf = Vec::with_capacity(16 * 1024);
+        let mut chunk = [0u8; 4096];
+        let mut read_total = 0usize;
+        loop {
+            use tokio::io::AsyncReadExt;
+            let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+            if n == 0 { break; }
+            buf.extend_from_slice(&chunk[..n]);
+            read_total += n;
+            if read_total >= 128 * 1024 { break; }
+        }
+        // Find "\r\n\r\n" to split headers from body.
+        let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or("malformed response")?;
+        let body = &buf[sep + 4..];
+        let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| format!("bad json: {e}"))?;
+        let servers = v.get("servers").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+        Ok::<Vec<serde_json::Value>, String>(servers)
+    };
+    match timeout(http_timeout, fut).await {
+        Ok(Ok(v))  => Ok(v),
+        Ok(Err(e)) => Err(e),
+        Err(_)     => Err("directory timed out".into()),
     }
 }
 
@@ -308,6 +361,18 @@ pub async fn launcher_request(
         "launcher.servers" => {
             let s = state.inner.lock().await;
             Ok(serde_json::to_value(&s.servers).unwrap())
+        }
+
+        "launcher.directory_fetch" => {
+            // GET <url>/v1/servers through reqwest… we don't have reqwest. Keep it
+            // dependency-free via a hand-rolled HTTP/1.1 GET on tokio::net::TcpStream.
+            let url = args.get("url").and_then(|v| v.as_str())
+                .ok_or_else(|| RpcError::Bad("missing `url`".into()))?.to_string();
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
+            match fetch_directory(&url, Duration::from_millis(timeout_ms)).await {
+                Ok(list) => Ok(json!({ "ok": true, "servers": list, "url": url })),
+                Err(e)   => Ok(json!({ "ok": false, "error": e,     "url": url })),
+            }
         }
 
         "launcher.probe_server" => {
