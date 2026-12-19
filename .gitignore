@@ -50,3 +50,7 @@ dist/
 
 # unified binary mirror (produced by CMake post-build + Run-Launcher.ps1)
 bin/
+
+# Rust service build outputs
+services/*/target/
+services/*/Cargo.lock
