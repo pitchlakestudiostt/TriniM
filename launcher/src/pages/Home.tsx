@@ -4,7 +4,6 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/com
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Spinner } from '@/components/ui/spinner';
-import { SectionHead } from '@/components/ui/section-head';
 import { cn } from '@/lib/utils';
 import { useAppStore } from '@/store/useAppStore';
 import { bridge } from '@/lib/bridge';
@@ -58,13 +57,24 @@ export function Home() {
 
   return (
     <div>
-      <SectionHead
-        eyebrow="Overview"
-        title="Welcome back"
-        subtitle="One button here spawns vodka, injects TriniHook, and joins your last server."
-      >
+      {/* Brand hero */}
+      <div className="relative mb-6 rounded-xl border border-border bg-gradient-to-br from-card to-background overflow-hidden">
+        <div
+          className="absolute inset-0 opacity-[0.07] pointer-events-none"
+          style={{ background: 'radial-gradient(1200px 300px at 50% -20%, hsl(var(--primary)) 0%, transparent 70%)' }}
+        />
+        <div className="relative py-6 px-8 flex items-center justify-between gap-6">
+          <img src="/logo.png" alt="TriniM" className="h-14 w-auto select-none pointer-events-none" draggable={false} />
+          <div className="text-right">
+            <div className="caption">Overview</div>
+            <div className="text-[14px] text-muted-foreground">Welcome back — one button spawns vodka, injects TriniHook, joins your last server.</div>
+          </div>
+        </div>
+      </div>
+      <div className="flex items-center justify-between mb-5">
+        <h1 className="text-[22px] font-semibold tracking-tight leading-tight">Ready to join</h1>
         <Badge variant="hot">Alpha</Badge>
-      </SectionHead>
+      </div>
 
       <Card className="mb-4">
         <CardContent className="flex items-center gap-6 p-5">

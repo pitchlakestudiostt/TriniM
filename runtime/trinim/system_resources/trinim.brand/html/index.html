@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>trinim.brand</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="stage">
+    <img id="logo" src="logo.png" alt="TriniM" draggable="false" />
+  </div>
+  <script>
+    'use strict';
+    const stage = document.getElementById('stage');
+    const logo  = document.getElementById('logo');
+
+    window.addEventListener('message', (ev) => {
+      let m = ev.data;
+      if (typeof m === 'string') { try { m = JSON.parse(m); } catch (e) { return; } }
+      if (!m || !m.type) return;
+      if (m.type === 'brand.show')  stage.classList.add('visible');
+      if (m.type === 'brand.hide')  stage.classList.remove('visible');
+      if (m.type === 'brand.pulse') {
+        stage.classList.add('visible');
+        logo.classList.remove('pulse'); void logo.offsetWidth; logo.classList.add('pulse');
+      }
+    });
+  </script>
+</body>
+</html>

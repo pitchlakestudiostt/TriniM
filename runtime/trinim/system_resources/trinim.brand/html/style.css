@@ -1,0 +1,44 @@
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;      /* never steals clicks from the game */
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#stage {
+  position: fixed;
+  top: 20px;
+  left: 50%;
+  transform: translate(-50%, -10px);
+  opacity: 0;
+  transition: opacity 600ms cubic-bezier(.22, 1, .36, 1),
+              transform 600ms cubic-bezier(.22, 1, .36, 1);
+  filter: drop-shadow(0 6px 18px rgba(0, 0, 0, 0.55));
+}
+#stage.visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+#logo {
+  display: block;
+  height: clamp(60px, 7vh, 110px);
+  width: auto;
+  pointer-events: none;
+  will-change: transform, filter;
+}
+
+/* One-shot pulse: subtle zoom + glow */
+#logo.pulse {
+  animation: brand-pulse 1300ms cubic-bezier(.22, 1, .36, 1) 1;
+}
+@keyframes brand-pulse {
+  0%   { transform: scale(1);      filter: drop-shadow(0 6px 18px rgba(0,0,0,.55)); }
+  18%  { transform: scale(1.055);  filter: drop-shadow(0 10px 30px rgba(255,220,100,.35)) drop-shadow(0 6px 18px rgba(0,0,0,.55)); }
+  60%  { transform: scale(1.01); }
+  100% { transform: scale(1); }
+}

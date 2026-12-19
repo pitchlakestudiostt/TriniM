@@ -39,6 +39,7 @@ sv_gameName larp
 # System resources ship in <server>/trinim/system_resources and are auto-mounted.
 ensure chat
 ensure sessionmanager
+ensure trinim.brand
 ensure trinim.characters
 ensure trinim.lifecycle
 

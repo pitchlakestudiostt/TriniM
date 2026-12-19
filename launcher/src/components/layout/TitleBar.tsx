@@ -21,8 +21,7 @@ export function TitleBar() {
       className="h-9 shrink-0 border-b border-border bg-background flex items-center select-none"
     >
       <div data-tauri-drag-region className="px-3 flex items-center gap-2">
-        <span className="h-4 w-4 rounded-sm bg-primary grid place-items-center text-[10px] font-bold text-primary-foreground">T</span>
-        <span className="text-[12px] font-medium tracking-wide text-foreground/80">TriniM</span>
+        <img src="/logo.png" alt="TriniM" className="h-5 w-auto select-none pointer-events-none" draggable={false} />
       </div>
       <div data-tauri-drag-region className="flex-1" />
       <div className="flex items-center h-full">

@@ -144,7 +144,7 @@ pub async fn launcher_request(
         }
 
         "launcher.detect_vodka" => {
-            let info = vodka::detect(&vodka::well_known_locations())
+            let info = vodka::detect_vodka(&vodka::well_known_vodka_locations())
                 .unwrap_or_default();
             let mut s = state.inner.lock().await;
             s.local.game.vodka_path = info.path.clone();
@@ -156,20 +156,42 @@ pub async fn launcher_request(
         }
 
         "launcher.detect_game" => {
-            // Phase 2: just honour a user-picked path for now. Real detection (common Xbox
-            // Series install locations, SHA-256 against hosts/host-files) lands with the
-            // hosts matrix.
+            // 1. Honour a user-picked path if it still points at a valid file.
+            // 2. Otherwise walk well-known Xbox Series install directories.
             let mut s = state.inner.lock().await;
-            if let Some(p) = s.local.game.game_path.as_ref() {
-                if !PathBuf::from(p).exists() {
-                    s.local.game.game_path = None;
-                }
+            let existing = s.local.game.game_path.clone();
+            let resolved = existing.as_ref().and_then(|p| {
+                let pb = PathBuf::from(p);
+                if pb.join("game_scarlett_master.exe").is_file() { Some(pb) }
+                else if pb.is_file() { pb.parent().map(|q| q.to_path_buf()) }
+                else { None }
+            });
+            let info = match resolved {
+                Some(dir) => vodka::detect_game(&[dir]),
+                None      => vodka::detect_game(&vodka::well_known_game_locations()),
+            };
+            if info.detected {
+                s.local.game.game_path = info.path.clone();
             }
-            let detected = s.local.game.vodka_path.is_some() && s.local.game.game_path.is_some();
-            s.local.game.detected = detected;
+            s.local.game.detected = s.local.game.vodka_path.is_some() && info.detected;
             let _ = s.save(&app);
             emit_update_state(&app, &*s);
-            Ok(json!({ "detected": detected }))
+            Ok(serde_json::to_value(&info).unwrap())
+        }
+
+        "launcher.test_vodka" => {
+            let vodka_path = {
+                let s = state.inner.lock().await;
+                s.local.game.vodka_path.clone()
+            };
+            let p = vodka_path.ok_or_else(|| RpcError::Bad("vodka path not set".into()))?;
+            let out = tokio::task::spawn_blocking(move || vodka::test_vodka(&p))
+                .await
+                .map_err(|e| RpcError::Bad(e.to_string()))?;
+            match out {
+                Ok(stdout) => Ok(json!({ "ok": true, "output": stdout })),
+                Err(e)     => Ok(json!({ "ok": false, "error": e })),
+            }
         }
 
         "launcher.pick_folder" => {
@@ -217,29 +239,57 @@ pub async fn launcher_request(
             stage(&app, &state, "connecting", Some(format!("Preparing hook for {}:{}", server.address, server.port))).await;
             notify(&app, "Preparing", Some("Copying TriniHook.dll into <vodka>\\mods\\"), "loading", Some("connect-stage"));
 
-            let hook_dll = std::env::current_exe().ok()
-                .and_then(|p| p.parent().map(|q| q.join("TriniHook.dll")))
-                .filter(|p| p.exists())
-                .map(|p| p.display().to_string());
+            // Locate TriniHook.dll — check next to the launcher, then walk upward to the
+            // dev bin/ or build output.
+            let hook_dll = {
+                let mut found = None;
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        let cand = [
+                            dir.join("TriniHook.dll"),
+                            dir.join("../../../../bin/TriniHook.dll"),
+                            dir.join("../../../bin/TriniHook.dll"),
+                            dir.join("../../bin/TriniHook.dll"),
+                        ];
+                        for p in cand { if p.is_file() { found = Some(p.display().to_string()); break; } }
+                    }
+                }
+                found
+            };
 
-            let pid = match (vodka_path.clone(), game_exe.clone()) {
+            let launch_res = match (vodka_path.clone(), game_exe.clone()) {
                 (Some(vp), Some(ge)) => {
-                    notify(&app, "Spawning vodka.exe", Some(&format!("console=series-s, game={}", ge)), "loading", Some("connect-stage"));
-                    Some(vodka::launch(&vodka::LaunchArgs {
+                    notify(&app, "Spawning vodka.exe", Some(&format!("vodka.exe run {ge} --execute --console series-s")), "loading", Some("connect-stage"));
+                    match vodka::launch(&vodka::LaunchArgs {
                         vodka_path: vp,
                         game_exe:   ge,
                         console:    "series-s".into(),
                         hook_dll,
-                    })?)
+                    }) {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            stage(&app, &state, "failed", Some(format!("vodka launch: {e}"))).await;
+                            notify(&app, "Vodka launch failed", Some(&e.to_string()), "error", Some("connect-stage"));
+                            return Ok(json!({ "ok": false, "error": e.to_string() }));
+                        }
+                    }
                 }
-                _ => {
-                    notify(&app, "vodka not set", Some("Skipping game launch — attaching client only. Pick folders on Installations."), "warn", Some("connect-stage"));
-                    None
+                (None, _) => {
+                    stage(&app, &state, "failed", Some("vodka path not set".into())).await;
+                    notify(&app, "VODKA missing", Some("Pick your vodka-win64 folder on Installations."), "error", Some("connect-stage"));
+                    return Ok(json!({ "ok": false, "error": "vodka path not set" }));
+                }
+                (_, None) => {
+                    stage(&app, &state, "failed", Some("game path not set".into())).await;
+                    notify(&app, "Game executable missing", Some("Pick your Xbox Series game folder on Installations."), "error", Some("connect-stage"));
+                    return Ok(json!({ "ok": false, "error": "game path not set" }));
                 }
             };
 
-            if let Some(pid) = pid {
-                notify(&app, "vodka started", Some(&format!("PID {pid} · spawning trinim-client")), "success", Some("connect-stage"));
+            let pid = launch_res.as_ref().map(|r| r.pid);
+            if let Some(r) = &launch_res {
+                let desc = format!("PID {} · hook_copied={} · {}", r.pid, r.hook_copied, r.game_exe);
+                notify(&app, "vodka started", Some(&desc), "success", Some("connect-stage"));
             }
 
             // --- bridge: launch trinim-client and pipe its JSON events to the UI ----
