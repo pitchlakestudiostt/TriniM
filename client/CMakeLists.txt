@@ -20,3 +20,5 @@ endif()
 if(MSVC)
   target_compile_options(trinim_client PRIVATE /W4 /WX)
 endif()
+
+trinim_mirror_target(trinim_client)

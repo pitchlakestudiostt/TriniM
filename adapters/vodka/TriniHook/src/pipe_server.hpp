@@ -7,16 +7,26 @@ namespace trinim::hook {
 
 class GameBridge;
 
-// Serves `\\.\pipe\trinim-hook.<pid>`. One client at a time (the trinim-client.exe companion).
-// Messages are UTF-8 JSON lines; `{"method":"<name>","args":{...},"id":<n>}` in,
-// `{"id":<n>,"result":...}` or `{"id":<n>,"error":"..."}` out.
+// Overlapped-I/O named-pipe server that wakes immediately when shutdown is requested.
+// Signal shutdown by calling request_stop() (safe from DllMain's detach path or any
+// other thread). The worker thread sees it before the next blocked wait.
 class PipeServer {
 public:
-  void run(GameBridge& bridge, volatile LONG* shutdown_flag);
+    PipeServer();
+    ~PipeServer();
+
+    PipeServer(const PipeServer&)            = delete;
+    PipeServer& operator=(const PipeServer&) = delete;
+
+    void run(GameBridge& bridge);
+    void request_stop();                 // wakes any blocked overlapped wait
 
 private:
-  void serve_one(HANDLE pipe, GameBridge& bridge, volatile LONG* shutdown_flag);
-  void dispatch(const char* line, std::size_t len, GameBridge& bridge, HANDLE pipe);
+    void serve_one(HANDLE pipe, GameBridge& bridge);
+    void dispatch(const char* line, std::size_t len, GameBridge& bridge, HANDLE pipe);
+    HANDLE wait_for_either(HANDLE pipe_event, DWORD timeout_ms);
+
+    HANDLE cancel_event_ = nullptr;      // auto-reset not used — manual so it stays set
 };
 
 }  // namespace trinim::hook

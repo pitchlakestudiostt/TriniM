@@ -30,3 +30,5 @@ endif()
 
 # Give the DLL a well-known subsystem so the vodka mods loader is happy.
 set_target_properties(TriniHook PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS OFF)
+
+trinim_mirror_target(TriniHook)

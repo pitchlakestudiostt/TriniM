@@ -12,6 +12,18 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
+# Mirror every built binary into <repo-root>/bin/ so you can double-click them from
+# Explorer without going through build/msvc-release/bin.
+set(TRINIM_BIN_DIR ${CMAKE_SOURCE_DIR}/bin)
+file(MAKE_DIRECTORY ${TRINIM_BIN_DIR})
+function(trinim_mirror_target target)
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${TRINIM_BIN_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:${target}> "${TRINIM_BIN_DIR}/"
+    VERBATIM
+  )
+endfunction()
+
 if(MSVC)
   add_compile_options(/W4 /permissive- /Zc:preprocessor /EHsc /utf-8 /MP)
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)

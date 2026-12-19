@@ -47,3 +47,6 @@ notes/*.strings.txt
 # distribution staging
 dist/
 *.tsbuildinfo
+
+# unified binary mirror (produced by CMake post-build + Run-Launcher.ps1)
+bin/

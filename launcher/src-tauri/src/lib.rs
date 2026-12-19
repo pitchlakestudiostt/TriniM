@@ -8,9 +8,14 @@ mod rpc;
 
 use std::sync::Arc;
 use tauri::Manager;
+use tokio::sync::{oneshot, Mutex};
 
+/// Shared across every Tauri command handler. `client_kill` is Some when a trinim-client
+/// child is alive; sending through it asks the stdout-pump task to kill the child and exit.
 pub struct AppState {
-    pub inner: Arc<tokio::sync::Mutex<state::LauncherState>>,
+    pub inner: Arc<Mutex<state::LauncherState>>,
+    pub client_kill: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    pub client_pid:  Arc<Mutex<Option<u32>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -25,7 +30,11 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
-            app.manage(AppState { inner: Arc::new(tokio::sync::Mutex::new(state::LauncherState::load(&app.handle()))) });
+            app.manage(AppState {
+                inner:       Arc::new(Mutex::new(state::LauncherState::load(&app.handle()))),
+                client_kill: Arc::new(Mutex::new(None)),
+                client_pid:  Arc::new(Mutex::new(None)),
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![rpc::launcher_request])

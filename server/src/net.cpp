@@ -7,10 +7,12 @@
 #include <ws2tcpip.h>
 
 #include <atomic>
+#include <memory>
 #include <mutex>
-#include <sstream>
+#include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 #pragma comment(lib, "Ws2_32.lib")
 
@@ -18,132 +20,109 @@ namespace trinim::server {
 
 using Json = nlohmann::json;
 
+namespace {
+constexpr std::size_t kMaxFrameBytes = 64 * 1024;   // one JSON line hard cap
+constexpr std::size_t kMaxBufferBytes = 256 * 1024; // in-flight read buffer
+}  // namespace
+
+// Per-session state. Owned by shared_ptr so the session thread and the sessions map
+// can both hold it independently; whichever drops its ref last triggers the cleanup.
+struct Session {
+    std::uint32_t      id = 0;
+    SOCKET             socket = INVALID_SOCKET;
+    std::mutex         write_mu;          // every ::send() on this socket goes under this
+    std::string        peer_address;
+    std::string        display_name;
+    std::atomic<bool>  alive { true };
+};
+
 struct Listener::Impl {
     std::string hostname;
     int         max_clients;
 
-    std::vector<SOCKET> listen_sockets;
+    std::vector<SOCKET>      listen_sockets;
     std::vector<std::thread> accept_threads;
-
-    std::atomic<bool> running { false };
-    std::atomic<std::uint32_t> next_session_id { 1 };
+    std::atomic<bool>        running { false };
+    std::atomic<std::uint32_t> next_id { 1 };
 
     mutable std::mutex sessions_mu;
-    std::unordered_map<std::uint32_t, SessionInfo> sessions;
-    std::vector<std::thread> session_threads;
+    std::unordered_map<std::uint32_t, std::shared_ptr<Session>> sessions;
 
     Impl(std::string h, int m) : hostname(std::move(h)), max_clients(m) {
-        WSADATA wsa{};
-        ::WSAStartup(MAKEWORD(2, 2), &wsa);
+        WSADATA w{};
+        ::WSAStartup(MAKEWORD(2, 2), &w);
     }
+
     ~Impl() {
-        stop_sockets();
-        for (auto& t : accept_threads)  if (t.joinable()) t.join();
-        for (auto& t : session_threads) if (t.joinable()) t.join();
+        // Shutdown ordering:
+        //   1. flip running → session loops see it between recv/accept iterations
+        //   2. close listen sockets → accept() returns INVALID_SOCKET immediately
+        //   3. snapshot sessions and shutdown their sockets → any blocked recv returns
+        //   4. join accept threads
+        //   5. session threads are detached and will self-cleanup as they wake
+        running.store(false);
+        close_all_listen_sockets();
+        std::vector<std::shared_ptr<Session>> snap;
+        {
+            std::lock_guard lk(sessions_mu);
+            snap.reserve(sessions.size());
+            for (auto& [_, s] : sessions) snap.push_back(s);
+        }
+        for (auto& s : snap) {
+            std::lock_guard lk(s->write_mu);
+            s->alive.store(false);
+            if (s->socket != INVALID_SOCKET) {
+                ::shutdown(s->socket, SD_BOTH);
+                ::closesocket(s->socket);
+                s->socket = INVALID_SOCKET;
+            }
+        }
+        for (auto& t : accept_threads) if (t.joinable()) t.join();
         ::WSACleanup();
     }
 
-    void stop_sockets() {
+    void close_all_listen_sockets() {
         for (auto s : listen_sockets) {
-            if (s != INVALID_SOCKET) { ::shutdown(s, SD_BOTH); ::closesocket(s); }
+            if (s != INVALID_SOCKET) {
+                ::shutdown(s, SD_BOTH);
+                ::closesocket(s);
+            }
         }
         listen_sockets.clear();
     }
 
-    static bool write_line(SOCKET s, const std::string& text) {
-        const std::string frame = text + "\n";
+    // Serializes every write on `s.socket`. Winsock allows concurrent send() on the same
+    // socket, but interleaving partial writes will corrupt line framing. One mutex per
+    // session makes that impossible without blocking unrelated sessions.
+    bool send_frame(Session& s, const std::string& line) {
+        if (!s.alive.load(std::memory_order_relaxed)) return false;
+        std::lock_guard lk(s.write_mu);
+        if (!s.alive.load(std::memory_order_relaxed) || s.socket == INVALID_SOCKET) return false;
+        const std::string frame = line + "\n";
         int sent = 0;
         while (sent < static_cast<int>(frame.size())) {
-            const int n = ::send(s, frame.data() + sent, static_cast<int>(frame.size()) - sent, 0);
-            if (n <= 0) return false;
+            const int n = ::send(s.socket, frame.data() + sent, static_cast<int>(frame.size()) - sent, 0);
+            if (n <= 0) {
+                s.alive.store(false, std::memory_order_relaxed);
+                return false;
+            }
             sent += n;
         }
         return true;
     }
 
-    void serve_one(SOCKET client, const std::string& peer_addr) {
-        const auto id = next_session_id.fetch_add(1, std::memory_order_relaxed);
+    // Snapshot the shared_ptrs under the sessions mutex, release the mutex, then send
+    // to each session under its own write mutex. If a session disconnects mid-broadcast
+    // its send_frame returns false harmlessly.
+    void broadcast_all(const Json& msg, std::uint32_t except_id = 0) {
+        std::vector<std::shared_ptr<Session>> snap;
         {
             std::lock_guard lk(sessions_mu);
-            sessions[id] = SessionInfo{ id, peer_addr, "" };
+            snap.reserve(sessions.size());
+            for (auto& [id, s] : sessions) if (id != except_id) snap.push_back(s);
         }
-        log::info("accepted session " + std::to_string(id) + " from " + peer_addr);
-
-        // Greet. The client reads this as its `welcome`.
-        Json hello = {
-            { "type",     "welcome" },
-            { "session",  id },
-            { "hostname", hostname },
-            { "capacity", max_clients },
-            { "protocol", "trinim/0.1" },
-        };
-        if (!write_line(client, hello.dump())) {
-            log::warn("session " + std::to_string(id) + " dropped during hello");
-            close_session(id, client);
-            return;
-        }
-
-        std::string buf;
-        buf.reserve(4096);
-        char chunk[4096];
-        while (running.load(std::memory_order_relaxed)) {
-            const int n = ::recv(client, chunk, sizeof(chunk), 0);
-            if (n <= 0) break;
-            buf.append(chunk, n);
-            std::size_t pos = 0;
-            while (true) {
-                const auto nl = buf.find('\n', pos);
-                if (nl == std::string::npos) break;
-                const std::string line(buf.data() + pos, nl - pos);
-                pos = nl + 1;
-                dispatch(client, id, line);
-            }
-            if (pos > 0) buf.erase(0, pos);
-            if (buf.size() > 1 * 1024 * 1024) buf.clear();  // defensive
-        }
-        log::info("session " + std::to_string(id) + " closed");
-        close_session(id, client);
-    }
-
-    void dispatch(SOCKET client, std::uint32_t id, const std::string& line) {
-        Json msg;
-        try { msg = Json::parse(line); }
-        catch (...) { return; }
-        const std::string type = msg.value("type", "");
-
-        if (type == "ping") {
-            Json reply = { { "type", "pong" }, { "players", session_count() }, { "capacity", max_clients } };
-            write_line(client, reply.dump());
-        } else if (type == "hello") {
-            const std::string name = msg.value("name", "");
-            {
-                std::lock_guard lk(sessions_mu);
-                if (auto it = sessions.find(id); it != sessions.end()) it->second.display_name = name;
-            }
-            Json ack = {
-                { "type",         "session.authenticated" },
-                { "session",      id },
-                { "display_name", name },
-            };
-            write_line(client, ack.dump());
-            log::info("session " + std::to_string(id) + " announced name='" + name + "'");
-        } else if (type == "chat.say") {
-            // Rebroadcast — the simplest useful demonstration that the bridge works.
-            const std::string text = msg.value("text", "");
-            const std::string from = [&]{
-                std::lock_guard lk(sessions_mu);
-                const auto it = sessions.find(id);
-                return (it != sessions.end() && !it->second.display_name.empty())
-                    ? it->second.display_name
-                    : ("Player " + std::to_string(id));
-            }();
-            Json line_msg = { { "type", "chat.line" }, { "from", from }, { "text", text } };
-            broadcast(line_msg);
-        } else if (type == "quit") {
-            Json bye = { { "type", "bye" } };
-            write_line(client, bye.dump());
-            ::shutdown(client, SD_BOTH);
-        }
+        const std::string payload = msg.dump();
+        for (auto& s : snap) send_frame(*s, payload);
     }
 
     std::size_t session_count() const {
@@ -151,27 +130,131 @@ struct Listener::Impl {
         return sessions.size();
     }
 
-    void broadcast(const Json& j) {
-        // For now we only remember the FD on the serve_one stack; a real broadcast table
-        // comes with the proper session registry. This stub still proves the bridge:
-        // each client sees its own echo and the server log shows every message.
-        std::lock_guard lk(sessions_mu);
-        log::info(std::string("broadcast: ") + j.dump());
+    void serve_session(std::shared_ptr<Session> self) {
+        log::info("session " + std::to_string(self->id) + " from " + self->peer_address);
+
+        const Json hello = {
+            { "type", "welcome" },
+            { "session", self->id },
+            { "hostname", hostname },
+            { "capacity", max_clients },
+            { "protocol", "trinim/0.1" },
+        };
+        if (!send_frame(*self, hello.dump())) {
+            cleanup_session(self->id);
+            return;
+        }
+
+        std::string buf;
+        buf.reserve(4096);
+        char chunk[4096];
+        while (self->alive.load() && running.load()) {
+            const int n = ::recv(self->socket, chunk, sizeof(chunk), 0);
+            if (n <= 0) break;
+            buf.append(chunk, static_cast<std::size_t>(n));
+            if (buf.size() > kMaxBufferBytes) {
+                log::warn("session " + std::to_string(self->id) + " buffer overrun — dropping");
+                send_frame(*self, R"({"type":"error","reason":"buffer_overrun"})");
+                break;
+            }
+            std::size_t pos = 0;
+            while (true) {
+                const auto nl = buf.find('\n', pos);
+                if (nl == std::string::npos) break;
+                const auto len = nl - pos;
+                if (len > kMaxFrameBytes) {
+                    send_frame(*self, R"({"type":"error","reason":"frame_too_large"})");
+                    pos = nl + 1;
+                    continue;
+                }
+                dispatch(*self, std::string(buf.data() + pos, len));
+                pos = nl + 1;
+            }
+            if (pos > 0) buf.erase(0, pos);
+        }
+
+        cleanup_session(self->id);
     }
 
-    void close_session(std::uint32_t id, SOCKET s) {
-        ::closesocket(s);
-        std::lock_guard lk(sessions_mu);
-        sessions.erase(id);
+    void dispatch(Session& s, const std::string& line) {
+        Json msg;
+        try { msg = Json::parse(line); }
+        catch (...) {
+            send_frame(s, R"({"type":"error","reason":"bad_json"})");
+            return;
+        }
+        const std::string type = msg.value("type", std::string{});
+
+        if (type == "ping") {
+            const Json pong = {
+                { "type", "pong" },
+                { "players", static_cast<std::uint64_t>(session_count()) },
+                { "capacity", max_clients },
+            };
+            send_frame(s, pong.dump());
+
+        } else if (type == "hello") {
+            const auto name = msg.value("name", std::string{});
+            {
+                std::lock_guard lk(s.write_mu);  // display_name is observable to broadcasts
+                s.display_name = name;
+            }
+            const Json ack = {
+                { "type", "session.authenticated" },
+                { "session", s.id },
+                { "display_name", name },
+            };
+            send_frame(s, ack.dump());
+            log::info("session " + std::to_string(s.id) + " named='" + name + "'");
+
+        } else if (type == "chat.say") {
+            const auto text = msg.value("text", std::string{});
+            if (text.empty() || text.size() > 400) {
+                send_frame(s, R"({"type":"error","reason":"chat_bounds"})");
+                return;
+            }
+            std::string from;
+            {
+                std::lock_guard lk(s.write_mu);
+                from = s.display_name.empty() ? ("Player " + std::to_string(s.id)) : s.display_name;
+            }
+            const Json line_msg = { { "type", "chat.line" }, { "from", from }, { "text", text } };
+            broadcast_all(line_msg);
+
+        } else if (type == "quit") {
+            send_frame(s, R"({"type":"bye"})");
+            s.alive.store(false);
+            std::lock_guard lk(s.write_mu);
+            if (s.socket != INVALID_SOCKET) ::shutdown(s.socket, SD_BOTH);
+        }
+    }
+
+    void cleanup_session(std::uint32_t id) {
+        std::shared_ptr<Session> s;
+        {
+            std::lock_guard lk(sessions_mu);
+            auto it = sessions.find(id);
+            if (it == sessions.end()) return;
+            s = it->second;
+            sessions.erase(it);
+        }
+        s->alive.store(false);
+        std::lock_guard lk(s->write_mu);
+        if (s->socket != INVALID_SOCKET) {
+            ::shutdown(s->socket, SD_BOTH);
+            ::closesocket(s->socket);
+            s->socket = INVALID_SOCKET;
+        }
+        log::info("session " + std::to_string(id) + " closed");
     }
 
     void accept_loop(SOCKET listen_fd) {
-        while (running.load(std::memory_order_relaxed)) {
+        while (running.load()) {
             sockaddr_in peer{};
             int peer_len = sizeof(peer);
             const SOCKET client = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &peer_len);
             if (client == INVALID_SOCKET) {
-                if (!running.load(std::memory_order_relaxed)) break;
+                if (!running.load()) break;
                 Sleep(50);
                 continue;
             }
@@ -181,14 +264,23 @@ struct Listener::Impl {
 
             if (static_cast<int>(session_count()) >= max_clients) {
                 log::warn("rejecting " + peer_addr + " — server full");
-                Json bye = { { "type", "error" }, { "reason", "server full" } };
-                const std::string frame = bye.dump() + "\n";
-                ::send(client, frame.data(), static_cast<int>(frame.size()), 0);
+                static constexpr char kFullFrame[] = "{\"type\":\"error\",\"reason\":\"server_full\"}\n";
+                ::send(client, kFullFrame, sizeof(kFullFrame) - 1, 0);
                 ::closesocket(client);
                 continue;
             }
 
-            session_threads.emplace_back([this, client, peer_addr] { serve_one(client, peer_addr); });
+            auto sp = std::make_shared<Session>();
+            sp->id = next_id.fetch_add(1);
+            sp->socket = client;
+            sp->peer_address = peer_addr;
+            {
+                std::lock_guard lk(sessions_mu);
+                sessions.emplace(sp->id, sp);
+            }
+            // Detached thread: self-cleans on recv exit; the shared_ptr keeps the
+            // Session alive until this thread ends.
+            std::thread([this, sp]() mutable { serve_session(std::move(sp)); }).detach();
         }
     }
 };
@@ -209,15 +301,14 @@ bool Listener::bind(const std::string& host, std::uint16_t port, std::string& er
     addr.sin_port   = htons(port);
     if (host == "0.0.0.0" || host.empty()) {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else {
-        if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-            error = "bad address: " + host;
-            ::closesocket(s); return false;
-        }
+    } else if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+        error = "bad address: " + host;
+        ::closesocket(s); return false;
     }
 
     if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        error = "bind() failed on " + host + ":" + std::to_string(port) + " (code " + std::to_string(::WSAGetLastError()) + ")";
+        error = "bind() failed on " + host + ":" + std::to_string(port) +
+                " (code " + std::to_string(::WSAGetLastError()) + ")";
         ::closesocket(s); return false;
     }
     if (::listen(s, SOMAXCONN) == SOCKET_ERROR) {
@@ -238,14 +329,16 @@ void Listener::start() {
 
 void Listener::stop() {
     impl_->running.store(false);
-    impl_->stop_sockets();
+    impl_->close_all_listen_sockets();
 }
 
 std::vector<SessionInfo> Listener::sessions() const {
     std::vector<SessionInfo> out;
     std::lock_guard lk(impl_->sessions_mu);
     out.reserve(impl_->sessions.size());
-    for (auto& [k, v] : impl_->sessions) out.push_back(v);
+    for (auto& [id, s] : impl_->sessions) {
+        out.push_back(SessionInfo{ id, s->peer_address, s->display_name });
+    }
     return out;
 }
 

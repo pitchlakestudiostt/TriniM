@@ -1,8 +1,8 @@
 // trinim-client: native driver for one Join. The launcher spawns one per session.
 //
-// When an --address is supplied, we actually connect over TCP and pump server events to
-// stdout as JSON lines. Without one, we fall back to the previous dry-emit behaviour so
-// the launcher can still probe us.
+// With an --address we open a TCP connection, send hello, read server events to stdout
+// as JSON lines, and (optionally) take stdin for interactive chat. Without one, we fall
+// back to the dry-emit behaviour so the launcher can still probe us.
 
 #include "cli.hpp"
 #include "net.hpp"
@@ -13,11 +13,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <mutex>
-#include <optional>
-#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -55,7 +56,7 @@ bool split_hostport(const std::string& spec, std::string& host, std::uint16_t& p
     const auto colon = spec.rfind(':');
     if (colon == std::string::npos) { host = spec; port = 30120; return true; }
     host = spec.substr(0, colon);
-    int v = std::atoi(spec.substr(colon + 1).c_str());
+    const long v = std::strtol(spec.c_str() + colon + 1, nullptr, 10);
     if (v <= 0 || v > 65535) return false;
     port = static_cast<std::uint16_t>(v);
     return true;
@@ -76,6 +77,7 @@ Usage: trinim-client [options] <address[:port]>
   --larp-pid <N>                PID of the attached game process
   --transport tcp               (default; only option today)
   --login-stdin 1               read a login token from stdin (first line, LF)
+  --interactive 1               keep stdin open for `quit` / chat lines
 
 Without arguments this is a no-op CLI.
 )";
@@ -95,7 +97,6 @@ Without arguments this is a no-op CLI.
         return 2;
     }
 
-    // Start record first, unconditional — the launcher reads this to confirm we booted.
     emit({
         {"type", "adapter"},
         {"adapter", cli.adapter.empty() ? "unset" : cli.adapter},
@@ -118,8 +119,6 @@ Without arguments this is a no-op CLI.
         return 2;
     }
 
-    // --- Real TCP connect from here on ---------------------------------------------
-
     std::string host;
     std::uint16_t port = 30120;
     if (!split_hostport(cli.address, host, port)) {
@@ -127,7 +126,7 @@ Without arguments this is a no-op CLI.
         return 2;
     }
 
-    // Credential pickup, if the launcher pushed one on stdin.
+    // Credential pickup.
     std::string login_token;
     if (cli.login_stdin) {
         if (!std::getline(std::cin, login_token)) {
@@ -139,21 +138,18 @@ Without arguments this is a no-op CLI.
             return 2;
         }
     } else if (cli.login_file) {
-        // Read first line only to match the SixM contract.
-        // (Minimal implementation; expand to proper token files later.)
         std::ifstream f(*cli.login_file);
         if (f) std::getline(f, login_token);
+        if (login_token.size() > 4096) login_token.clear();
     } else if (cli.login_inline) {
         login_token = *cli.login_inline;
+        if (login_token.size() > 4096) login_token.clear();
     }
 
     emit({{"type", "login"}, {"ok", !login_token.empty()}});
 
-    std::atomic<bool> stop_reading { false };
     trinim::client::Connection conn([&](const Json& msg) {
-        emit({ {"type", msg.value("type", std::string{"server_event"})},
-               {"server", msg} });
-        if (msg.value("type", "") == "bye") stop_reading.store(true);
+        emit({{"type", msg.value("type", std::string{"server_event"})}, {"server", msg}});
     });
 
     std::string err;
@@ -163,44 +159,59 @@ Without arguments this is a no-op CLI.
     }
     emit({{"type", "connected"}, {"host", host}, {"port", port}});
 
-    // Hello
+    // Hello.
     conn.send({ {"type", "hello"},
                 {"protocol", "trinim/0.1"},
-                {"client", "trinim-client/0.1.0"},
-                {"name", "Player"},
+                {"client",   "trinim-client/0.1.0"},
+                {"name",     "Player"},
                 {"larp_pid", cli.game_pid.value_or(0)},
                 {"has_token", !login_token.empty()} });
 
-    // Server → stdout pump runs in its own thread.
+    // Reader thread. Calls mark_stopped() on exit.
     std::thread reader([&]{ conn.run_blocking(); });
 
-    // Ping loop every 5 s so the launcher sees sustained progress.
+    // Pinger: every 5 s. Wakes early on close via wait_for_stop so shutdown is prompt.
     std::thread pinger([&]{
-        while (!stop_reading.load()) {
-            std::this_thread::sleep_for(std::chrono::seconds(5));
-            if (stop_reading.load()) break;
+        while (!conn.stopped()) {
+            if (conn.wait_for_stop(5000)) break;
             conn.send({ {"type", "ping"} });
         }
     });
 
-    // Interactive mode: read stdin for `quit` lines.
+    // Interactive stdin — only read when the launcher asked for it.
+    std::thread stdin_reader;
+    std::atomic<bool> quit_requested { false };
     if (cli.interactive) {
-        std::string line;
-        while (std::getline(std::cin, line)) {
-            if (line == "quit") { conn.send({ {"type", "quit"} }); break; }
-            if (!line.empty()) conn.send({ {"type", "chat.say"}, {"text", line} });
-        }
-    } else {
-        // Non-interactive: wait until the reader thread exits or a stop signal arrives.
-        while (!stop_reading.load() && reader.joinable()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        }
+        stdin_reader = std::thread([&]{
+            std::string line;
+            while (!conn.stopped() && std::getline(std::cin, line)) {
+                if (line == "quit") {
+                    quit_requested.store(true);
+                    conn.send({ {"type", "quit"} });
+                    break;
+                }
+                if (!line.empty() && line.size() <= 400) {
+                    conn.send({ {"type", "chat.say"}, {"text", line} });
+                }
+            }
+        });
     }
 
-    stop_reading.store(true);
+    // Main waits on the Connection's stop signal — one-shot, no polling.
+    conn.wait_for_stop(static_cast<unsigned>(cli.timeout_ms.value_or(0)) ? *cli.timeout_ms : 60u * 60u * 1000u);
     conn.close();
+
     if (reader.joinable()) reader.join();
     if (pinger.joinable()) pinger.join();
-    emit({{"type", "stopped"}, {"ok", true}});
+    if (stdin_reader.joinable()) {
+#ifdef _WIN32
+        // getline on stdin may be blocked; close stdin so the thread wakes.
+        HANDLE in = ::GetStdHandle(STD_INPUT_HANDLE);
+        if (in) ::CancelIoEx(in, nullptr);
+#endif
+        stdin_reader.join();
+    }
+
+    emit({{"type", "stopped"}, {"ok", true}, {"user_quit", quit_requested.load()}});
     return 0;
 }

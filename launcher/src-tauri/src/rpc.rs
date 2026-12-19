@@ -153,60 +153,97 @@ pub async fn launcher_request(
             }
 
             // --- bridge: launch trinim-client and pipe its JSON events to the UI ----
+            // First, make sure any previous child is gone — stacked clients would race on
+            // the pipe and produce duplicate session events.
+            terminate_client(&state).await;
+
             let client_exe = crate::state::LauncherState::find_client_exe();
             let server_addr = format!("{}:{}", server.address, server.port);
 
             if let Some(exe) = client_exe {
-                stage(&app, &state, "authenticating", Some(format!("trinim-client → {}", server_addr))).await;
+                stage(&app, &state, "authenticating", Some(format!("trinim-client → {server_addr}"))).await;
 
-                let app_for_task = app.clone();
-                let state_for_task = state.inner.clone();
-                let session_name = server.name.clone();
-                let pid_for_task = pid;
-                let addr_for_task = server_addr.clone();
-                tokio::spawn(async move {
-                    let mut cmd = Command::new(&exe);
-                    cmd.arg("--adapter").arg("larp")
-                       .arg("--transport").arg("tcp");
-                    if let Some(p) = pid_for_task { cmd.arg("--larp-pid").arg(p.to_string()); }
-                    cmd.arg(&addr_for_task);
-                    cmd.stdout(Stdio::piped())
-                       .stderr(Stdio::piped())
-                       .stdin(Stdio::null());
-                    #[cfg(windows)]
-                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                let mut cmd = Command::new(&exe);
+                cmd.arg("--adapter").arg("larp").arg("--transport").arg("tcp");
+                if let Some(p) = pid { cmd.arg("--larp-pid").arg(p.to_string()); }
+                cmd.arg(&server_addr)
+                   .stdout(Stdio::piped())
+                   .stderr(Stdio::piped())
+                   .stdin(Stdio::null())
+                   .kill_on_drop(true);
+                #[cfg(windows)]
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-                    match cmd.spawn() {
-                        Err(e) => {
-                            let app = app_for_task.clone();
-                            notify(&app, "Client spawn failed", Some(&e.to_string()), "error", Some("client-stream"));
-                            let mut s = state_for_task.lock().await;
-                            s.connection.state = "failed".into();
-                            s.connection.message = Some(format!("spawn: {e}"));
-                            emit_update_state(&app, &*s);
-                        }
-                        Ok(mut child) => {
-                            if let Some(stdout) = child.stdout.take() {
-                                let reader = BufReader::new(stdout);
-                                let mut lines = reader.lines();
-                                while let Ok(Some(line)) = lines.next_line().await {
-                                    let parsed: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| json!({ "raw": line }));
-                                    handle_client_event(&app_for_task, &state_for_task, &parsed, &session_name, &addr_for_task).await;
+                match cmd.spawn() {
+                    Err(e) => {
+                        notify(&app, "Client spawn failed", Some(&e.to_string()), "error", Some("client-stream"));
+                        stage(&app, &state, "failed", Some(format!("spawn: {e}"))).await;
+                    }
+                    Ok(mut child) => {
+                        let child_pid = child.id();
+                        if let Some(id) = child_pid { *state.client_pid.lock().await = Some(id); }
+
+                        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+                        *state.client_kill.lock().await = Some(kill_tx);
+
+                        let app_for_task   = app.clone();
+                        let state_for_task = state.inner.clone();
+                        let kill_slot      = state.client_kill.clone();
+                        let pid_slot       = state.client_pid.clone();
+                        let session_name   = server.name.clone();
+                        let addr_for_task  = server_addr.clone();
+
+                        tokio::spawn(async move {
+                            let stdout = child.stdout.take();
+                            let stderr = child.stderr.take();
+
+                            // stderr is drained in a side task so the OS pipe never fills.
+                            if let Some(e) = stderr {
+                                tokio::spawn(async move {
+                                    let mut lines = BufReader::new(e).lines();
+                                    while let Ok(Some(_)) = lines.next_line().await {}
+                                });
+                            }
+
+                            let mut lines = stdout.map(|s| BufReader::new(s).lines());
+
+                            tokio::select! {
+                                _ = async {
+                                    if let Some(l) = lines.as_mut() {
+                                        while let Ok(Some(line)) = l.next_line().await {
+                                            let parsed: serde_json::Value = serde_json::from_str(&line)
+                                                .unwrap_or_else(|_| json!({ "raw": line }));
+                                            handle_client_event(&app_for_task, &state_for_task,
+                                                                &parsed, &session_name, &addr_for_task).await;
+                                        }
+                                    }
+                                    let _ = child.wait().await;
+                                } => {}
+                                _ = kill_rx => {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    notify(&app_for_task, "Client stopped", None, "info", Some("client-stream"));
                                 }
                             }
-                            let _ = child.wait().await;
-                            let mut s = state_for_task.lock().await;
-                            if s.connection.state != "connected" {
-                                s.connection.state = "disconnected".into();
+
+                            {
+                                *kill_slot.lock().await = None;
+                                *pid_slot.lock().await  = None;
                             }
-                            s.connection.message = Some("trinim-client exited".into());
+
+                            let mut s = state_for_task.lock().await;
+                            if s.connection.state != "disconnected" && s.connection.state != "failed" {
+                                s.connection.state = "disconnected".into();
+                                s.connection.message = Some("trinim-client exited".into());
+                            }
                             emit_update_state(&app_for_task, &*s);
-                            notify(&app_for_task, "Client exited", None, "info", Some("client-stream"));
-                        }
+                        });
                     }
-                });
+                }
             } else {
-                notify(&app, "trinim-client missing", Some("Build the C++ side (ops\\Build.ps1) so the launcher can bridge to the server."), "warn", Some("connect-stage"));
+                notify(&app, "trinim-client missing",
+                       Some("Build the C++ side (ops\\Build.ps1) so the launcher can bridge to the server."),
+                       "warn", Some("connect-stage"));
                 stage(&app, &state, "failed", Some("trinim-client.exe not found".into())).await;
             }
 
@@ -221,6 +258,7 @@ pub async fn launcher_request(
         }
 
         "launcher.disconnect" => {
+            terminate_client(&state).await;
             stage(&app, &state, "idle", None).await;
             notify(&app, "Disconnected", None, "info", None);
             Ok(json!({ "ok": true }))
@@ -268,6 +306,12 @@ pub async fn launcher_request(
         // yet. Returning `{ ok: true, todo: method }` keeps the UI usable without faking data.
         other => Ok(json!({ "ok": true, "todo": other })),
     }
+}
+
+/// Signals the stdout-pump task to kill its child and exit. Idempotent.
+async fn terminate_client(state: &State<'_, AppState>) {
+    let tx = state.client_kill.lock().await.take();
+    if let Some(tx) = tx { let _ = tx.send(()); }
 }
 
 fn emit_update_state(app: &tauri::AppHandle, s: &crate::state::LauncherState) {

@@ -43,8 +43,16 @@ if ($Build -or $Exe) {
     if ($pnpm) { & pnpm tauri build @flags } else { & npx tauri build @flags }
     if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
     $outDir = Join-Path $root 'launcher\src-tauri\target\release'
-    Write-Host "`nbinary:"
-    Get-ChildItem $outDir -File -Filter '*.exe' | Format-Table Name,Length,LastWriteTime
+    $launcherExe = Join-Path $outDir 'trinim-launcher.exe'
+
+    # Mirror the launcher into <repo-root>/bin/ beside the C++ binaries.
+    $binDir = Join-Path $root 'bin'
+    if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir | Out-Null }
+    if (Test-Path $launcherExe) { Copy-Item $launcherExe (Join-Path $binDir 'trinim-launcher.exe') -Force }
+
+    Write-Host "`nbinaries:"
+    Get-ChildItem $binDir -File | Sort-Object Name | Format-Table Name,Length,LastWriteTime
+
     if ($Build) {
         $bundleDir = Join-Path $outDir 'bundle'
         if (Test-Path $bundleDir) {
