@@ -1,22 +1,41 @@
-import { useMemo, useState } from 'react';
-import { Play, Star, RefreshCw, Search, Plus } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Play, Star, RefreshCw, Search, Plus, Trash2, Globe } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Spinner } from '@/components/ui/spinner';
 import { SectionHead } from '@/components/ui/section-head';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import { useAppStore } from '@/store/useAppStore';
 import { bridge } from '@/lib/bridge';
 import { notify } from '@/lib/notify';
 
+type ProbeInfo = {
+  ok: boolean;
+  host?: string;
+  port?: number;
+  error?: string;
+  info?: {
+    hostname?: string; players?: number; capacity?: number;
+    mode?: string; game?: string; protocol?: string; description?: string;
+  };
+};
+
 export function Servers() {
-  const servers = useAppStore((s) => s.state.servers);
-  const refresh = useAppStore((s) => s.refresh);
+  const servers  = useAppStore((s) => s.state.servers);
+  const refresh  = useAppStore((s) => s.refresh);
   const [q, setQ] = useState('');
   const [favFilter, setFavFilter] = useState(false);
   const [joiningId, setJoiningId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+
+  // Background re-probe every 30 s so player counts aren't stale.
+  useEffect(() => {
+    const t = setInterval(() => { bridge.request('launcher.refresh').then(() => refresh()).catch(() => {}); }, 30000);
+    return () => clearInterval(t);
+  }, [refresh]);
 
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();
@@ -30,12 +49,12 @@ export function Servers() {
   async function doRefresh() {
     setRefreshing(true);
     const id = `refresh-${Date.now()}`;
-    notify.loading('Refreshing directory', { id });
+    notify.loading('Probing servers', { id });
     try {
-      await bridge.request('launcher.refresh');
+      const r = await bridge.request<{ ok: boolean; updated: number }>('launcher.refresh');
       await refresh();
       notify.dismiss(id);
-      notify.success('Directory refreshed', { description: `${servers.length} server${servers.length === 1 ? '' : 's'} known` });
+      notify.success('Directory refreshed', { description: `${r.updated} server${r.updated === 1 ? '' : 's'} responded` });
     } catch (e: unknown) {
       notify.dismiss(id);
       notify.error('Refresh failed', { description: e instanceof Error ? e.message : String(e) });
@@ -61,17 +80,27 @@ export function Servers() {
     }
   }
 
+  async function remove(id: string, name: string) {
+    try {
+      await bridge.request('launcher.remove_server', { id });
+      await refresh();
+      notify.success(`Removed ${name}`);
+    } catch (e: unknown) {
+      notify.error('Remove failed', { description: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
   return (
     <div>
       <SectionHead
         eyebrow="Directory"
         title="Servers"
-        subtitle="Public directory, your favourites and local-dev entries land here."
+        subtitle="Add a TriniM server by its address — the launcher probes it and keeps player counts fresh."
       >
         <Button size="sm" variant="outline" onClick={doRefresh} disabled={refreshing}>
           {refreshing ? <Spinner /> : <RefreshCw />} Refresh
         </Button>
-        <Button size="sm" onClick={() => notify.info('Server add dialog coming soon')}><Plus /> Add</Button>
+        <Button size="sm" onClick={() => setAddOpen(true)}><Plus /> Add server</Button>
       </SectionHead>
 
       <div className="flex items-center gap-2 mb-3">
@@ -105,12 +134,14 @@ export function Servers() {
             </thead>
             <tbody>
               {filtered.length === 0 && (
-                <tr><td colSpan={6} className="px-5 py-10 text-center text-muted-foreground">
-                  {servers.length === 0 ? 'No servers yet — the directory will populate here.' : 'No matches.'}
+                <tr><td colSpan={6} className="px-5 py-12 text-center text-muted-foreground">
+                  {servers.length === 0
+                    ? <>No servers yet. <button onClick={() => setAddOpen(true)} className="underline text-foreground">Add one</button> by its address.</>
+                    : 'No matches.'}
                 </td></tr>
               )}
               {filtered.map((s) => (
-                <tr key={s.id} className="border-t border-border/60 hover:bg-accent/40 transition-colors">
+                <tr key={s.id} className="border-t border-border/60 hover:bg-accent/40 transition-colors group">
                   <td className="pl-5 pr-2 py-3">
                     <div className="flex items-center gap-2">
                       {s.favourite && <Star size={11} className="text-amber-400 fill-amber-400" />}
@@ -127,7 +158,11 @@ export function Servers() {
                       ? <span className="text-muted-foreground">—</span>
                       : <Badge variant={s.ping_ms < 60 ? 'good' : s.ping_ms < 120 ? 'muted' : 'bad'}>{s.ping_ms} ms</Badge>}
                   </td>
-                  <td className="pr-5 py-3 text-right">
+                  <td className="pr-5 py-3 text-right space-x-1">
+                    <Button size="sm" variant="ghost" className="opacity-0 group-hover:opacity-100 h-7 w-7 p-0"
+                            onClick={() => remove(s.id, s.name)} title="Remove">
+                      <Trash2 size={12} />
+                    </Button>
                     <Button size="sm" onClick={() => join(s.id, s.name)} disabled={joiningId !== null}>
                       {joiningId === s.id ? <Spinner /> : <Play />} Join
                     </Button>
@@ -138,6 +173,8 @@ export function Servers() {
           </table>
         </CardContent>
       </Card>
+
+      <AddServerDialog open={addOpen} onOpenChange={setAddOpen} />
     </div>
   );
 }
@@ -148,8 +185,7 @@ function PlayerBar({ current, capacity }: { current: number; capacity: number })
     <div className="flex items-center gap-2 min-w-[90px]">
       <div className="h-1 flex-1 rounded-full bg-muted overflow-hidden">
         <div
-          className={cn(
-            'h-full rounded-full transition-all',
+          className={cn('h-full rounded-full transition-all',
             pct < 70 ? 'bg-foreground/60' : pct < 95 ? 'bg-amber-400/80' : 'bg-rose-400/80',
           )}
           style={{ width: `${pct}%` }}
@@ -157,5 +193,119 @@ function PlayerBar({ current, capacity }: { current: number; capacity: number })
       </div>
       <span className="text-[12px] text-muted-foreground tabular-nums">{current}/{capacity || '?'}</span>
     </div>
+  );
+}
+
+function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+  const refresh = useAppStore((s) => s.refresh);
+  const [address, setAddress] = useState('');
+  const [name,    setName]    = useState('');
+  const [probe,   setProbe]   = useState<ProbeInfo | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [adding,  setAdding]  = useState(false);
+
+  useEffect(() => {
+    if (!open) { setAddress(''); setName(''); setProbe(null); setProbing(false); setAdding(false); }
+  }, [open]);
+
+  async function doProbe() {
+    const a = address.trim(); if (!a) return;
+    setProbing(true);
+    setProbe(null);
+    try {
+      const r = await bridge.request<ProbeInfo>('launcher.probe_server', { address: a, timeout_ms: 3000 });
+      setProbe(r);
+      if (r.ok && !name) setName(r.info?.hostname ?? '');
+    } catch (e: unknown) {
+      setProbe({ ok: false, error: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setProbing(false);
+    }
+  }
+
+  async function doAdd() {
+    const a = address.trim(); if (!a) return;
+    setAdding(true);
+    try {
+      await bridge.request('launcher.add_server', { address: a, name: name.trim() || probe?.info?.hostname });
+      await refresh();
+      notify.success('Server added');
+      onOpenChange(false);
+    } catch (e: unknown) {
+      notify.error('Add failed', { description: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Add a TriniM server</DialogTitle>
+          <DialogDescription>
+            Enter <code className="font-mono text-foreground/80">host:port</code> — your VPS address or
+            a private IPv4. The launcher opens a short TCP probe to verify the server is live.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="grid gap-3">
+          <label className="text-[12px] font-medium">Address</label>
+          <div className="flex gap-2">
+            <input
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') doProbe(); }}
+              placeholder="203.0.113.10:30120"
+              className="flex-1 h-9 px-3 rounded-md border border-input bg-background text-[13px] font-mono placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            />
+            <Button size="sm" variant="outline" onClick={doProbe} disabled={probing || !address.trim()}>
+              {probing ? <Spinner /> : <Globe />} Probe
+            </Button>
+          </div>
+
+          <label className="text-[12px] font-medium">Display name (optional)</label>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="My TriniM server"
+            className="h-9 px-3 rounded-md border border-input bg-background text-[13px] placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          />
+
+          {probe && (
+            <Card className="mt-1">
+              <CardContent className="p-3 text-[12.5px]">
+                {probe.ok && probe.info ? (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium">{probe.info.hostname}</span>
+                      <Badge variant="good">online</Badge>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 text-muted-foreground">
+                      <div>mode: <span className="text-foreground">{probe.info.mode ?? 'freeroam'}</span></div>
+                      <div>players: <span className="text-foreground tabular-nums">{probe.info.players ?? 0}/{probe.info.capacity ?? '?'}</span></div>
+                      <div>proto: <span className="text-foreground font-mono">{probe.info.protocol ?? 'trinim/0.1'}</span></div>
+                    </div>
+                    {probe.info.description && <div className="text-muted-foreground mt-1">{probe.info.description}</div>}
+                  </div>
+                ) : (
+                  <div>
+                    <Badge variant="bad">probe failed</Badge>
+                    <div className="mt-1 text-muted-foreground font-mono text-[11.5px]">{probe.error}</div>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button onClick={doAdd} disabled={adding || !address.trim()}>
+            {adding ? <Spinner /> : <Plus />} Add
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -6,11 +6,48 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
 use tauri::{Emitter, State};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::Command;
+use tokio::time::{timeout, Duration};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+async fn probe_one(host: &str, port: u16, probe_timeout: Duration) -> Result<serde_json::Value, String> {
+    let fut = async move {
+        let addr = format!("{host}:{port}");
+        let stream = TcpStream::connect(&addr).await.map_err(|e| e.to_string())?;
+        // Split into independent read/write halves so we can read the welcome and send a
+        // quit back-to-back without aliasing the same stream.
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.map_err(|e| e.to_string())?;
+        // Polite: tell the server we're done so it frees the session slot right away.
+        let _ = write_half.write_all(b"{\"type\":\"quit\"}\n").await;
+        let _ = write_half.shutdown().await;
+        let parsed: serde_json::Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("non-JSON reply: {e}"))?;
+        Ok::<serde_json::Value, String>(parsed)
+    };
+    match timeout(probe_timeout, fut).await {
+        Ok(Ok(v))  => Ok(v),
+        Ok(Err(e)) => Err(e),
+        Err(_)     => Err("probe timed out".into()),
+    }
+}
+
+fn split_addr(raw: &str) -> Result<(String, u16), String> {
+    let t = raw.trim();
+    if let Some((h, p)) = t.rsplit_once(':') {
+        let port: u16 = p.parse().map_err(|_| "bad port".to_string())?;
+        if port == 0 { return Err("bad port".into()); }
+        Ok((h.to_string(), port))
+    } else {
+        Ok((t.to_string(), 30120))
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
@@ -268,14 +305,105 @@ pub async fn launcher_request(
             Ok(json!({ "ok": true, "note": "offline launch hook comes with the game adapter" }))
         }
 
-        "launcher.refresh" => {
-            // Phase-2 stub — real directory fetch lives behind launcher.servers.
-            Ok(json!({ "ok": true }))
-        }
-
         "launcher.servers" => {
             let s = state.inner.lock().await;
             Ok(serde_json::to_value(&s.servers).unwrap())
+        }
+
+        "launcher.probe_server" => {
+            let addr = args.get("address").and_then(|v| v.as_str())
+                .ok_or_else(|| RpcError::Bad("missing `address`".into()))?.to_string();
+            let (host, port) = split_addr(&addr).map_err(RpcError::Bad)?;
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(3000);
+            match probe_one(&host, port, Duration::from_millis(timeout_ms)).await {
+                Ok(info) => Ok(json!({ "ok": true, "info": info, "host": host, "port": port })),
+                Err(e)   => Ok(json!({ "ok": false, "error": e, "host": host, "port": port })),
+            }
+        }
+
+        "launcher.add_server" => {
+            let name    = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let address = args.get("address").and_then(|v| v.as_str())
+                .ok_or_else(|| RpcError::Bad("missing `address`".into()))?.to_string();
+            let (host, port) = split_addr(&address).map_err(RpcError::Bad)?;
+
+            // Probe up-front so entries we save already carry real metadata.
+            let probe = probe_one(&host, port, Duration::from_millis(3000)).await.ok();
+            let info  = probe.unwrap_or_else(|| serde_json::json!({}));
+            let hostname = info.get("hostname").and_then(|v| v.as_str()).unwrap_or(if name.is_empty() { "Unnamed" } else { &name });
+            let capacity = info.get("capacity").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let players  = info.get("players").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let mode     = info.get("mode").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+            let id = format!("manual-{}-{}", host.replace(['.', ':'], "_"), port);
+            let server = crate::state::Server {
+                id: id.clone(),
+                name: hostname.to_string(),
+                address: host,
+                port,
+                mode,
+                region: Some("custom".into()),
+                players,
+                capacity,
+                ping_ms: None,
+                favourite: Some(true),
+                tls_pin: None,
+            };
+
+            let mut s = state.inner.lock().await;
+            if let Some(existing) = s.servers.iter_mut().find(|x| x.id == id) {
+                *existing = server;
+            } else {
+                s.servers.push(server);
+            }
+            s.last_server = Some(id.clone());
+            let _ = s.save(&app);
+            emit_update_state(&app, &*s);
+            Ok(json!({ "ok": true, "id": id }))
+        }
+
+        "launcher.remove_server" => {
+            let id = args.get("id").and_then(|v| v.as_str())
+                .ok_or_else(|| RpcError::Bad("missing `id`".into()))?.to_string();
+            let mut s = state.inner.lock().await;
+            s.servers.retain(|x| x.id != id);
+            if s.last_server.as_deref() == Some(&id) { s.last_server = None; }
+            let _ = s.save(&app);
+            emit_update_state(&app, &*s);
+            Ok(json!({ "ok": true }))
+        }
+
+        "launcher.refresh" => {
+            // Re-probe every server in parallel and update counts.
+            let addrs: Vec<(String, String, u16)> = {
+                let s = state.inner.lock().await;
+                s.servers.iter().map(|sv| (sv.id.clone(), sv.address.clone(), sv.port)).collect()
+            };
+            let mut handles = Vec::new();
+            for (id, host, port) in addrs {
+                handles.push(tokio::spawn(async move {
+                    let r = probe_one(&host, port, Duration::from_millis(2500)).await;
+                    (id, r.ok())
+                }));
+            }
+            let mut updated = 0usize;
+            for h in handles {
+                if let Ok((id, Some(info))) = h.await {
+                    let mut s = state.inner.lock().await;
+                    if let Some(sv) = s.servers.iter_mut().find(|x| x.id == id) {
+                        if let Some(p) = info.get("players").and_then(|v| v.as_u64())  { sv.players  = Some(p as u32); }
+                        if let Some(c) = info.get("capacity").and_then(|v| v.as_u64()) { sv.capacity = Some(c as u32); }
+                        if let Some(m) = info.get("mode").and_then(|v| v.as_str())    { sv.mode = Some(m.to_string()); }
+                        if let Some(h) = info.get("hostname").and_then(|v| v.as_str()){
+                            if !h.is_empty() { sv.name = h.to_string(); }
+                        }
+                        updated += 1;
+                    }
+                }
+            }
+            let s = state.inner.lock().await;
+            emit_update_state(&app, &*s);
+            Ok(json!({ "ok": true, "updated": updated }))
         }
 
         "launcher.hardware" => Ok(json!({

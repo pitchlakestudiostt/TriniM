@@ -66,6 +66,12 @@ struct ServerMain final : public trinim::services::IServerMain, public trinim::c
 
         hostname    = cfg.sv_hostname;
         max_clients = cfg.sv_maxclients;
+        cfg_game    = cfg.sv_gameName;
+        cfg_description = cfg.sv_projectDesc;
+        {
+            const auto it = cfg.sets_vars.find("mode");
+            if (it != cfg.sets_vars.end()) cfg_mode = it->second;
+        }
 
         ctx->log("info", (std::string("hostname: ") + hostname).c_str());
         ctx->log("info", (std::string("game    : ") + cfg.sv_gameName).c_str());
@@ -141,11 +147,9 @@ struct ServerMain final : public trinim::services::IServerMain, public trinim::c
             auto* tcp = reinterpret_cast<trinim::services::INetTcpServer*>(
                 ctx->get_service(trinim::services::kNetTcpServer));
             if (!tcp) return;
-            const Json welcome = {
-                {"type", "welcome"}, {"session", id},
-                {"hostname", hostname}, {"capacity", max_clients},
-                {"protocol", "trinim/0.1"},
-            };
+            // welcome carries enough for a one-shot status probe from the launcher: the
+            // launcher connects, reads this line, disconnects — no handshake required.
+            const Json welcome = status_frame("welcome", id);
             const auto s = welcome.dump();
             tcp->send_to(id, s.data(), s.size());
             ctx->log("info", (std::string("session ") + std::to_string(id) + " up").c_str());
@@ -155,6 +159,28 @@ struct ServerMain final : public trinim::services::IServerMain, public trinim::c
             ctx->log("info", (std::string("session ") + std::to_string(id) + " gone").c_str());
         }
     }
+
+    // Shared shape for welcome + explicit status requests. Pre-auth so the launcher's
+    // browser can probe without any credential.
+    Json status_frame(const char* type, std::uint32_t session_id) {
+        std::size_t players = 0;
+        { std::lock_guard lk(sess_mu); players = sess.size(); }
+        return Json{
+            {"type", type},
+            {"session",  session_id},
+            {"hostname", hostname},
+            {"capacity", max_clients},
+            {"players",  players},
+            {"mode",     cfg_mode},
+            {"game",     cfg_game},
+            {"description", cfg_description},
+            {"protocol", "trinim/0.1"},
+        };
+    }
+
+    std::string cfg_mode = "freeroam";
+    std::string cfg_game = "larp";
+    std::string cfg_description;
 
     void on_line(std::uint32_t id, const char* /*peer*/, const char* line, std::size_t len) {
         auto* tcp = reinterpret_cast<trinim::services::INetTcpServer*>(
@@ -168,6 +194,10 @@ struct ServerMain final : public trinim::services::IServerMain, public trinim::c
         if (type == "ping") {
             const Json pong = { {"type", "pong"}, {"players", sess.size()}, {"capacity", max_clients} };
             const auto s = pong.dump();
+            tcp->send_to(id, s.data(), s.size());
+        } else if (type == "status") {
+            const Json out = status_frame("status.info", id);
+            const auto s = out.dump();
             tcp->send_to(id, s.data(), s.size());
         } else if (type == "hello") {
             const auto nm = msg.value("name", "");
